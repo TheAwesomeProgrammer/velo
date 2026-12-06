@@ -1,4 +1,5 @@
 import { DAVClient, type DAVCalendar, type DAVObject } from "tsdav";
+import { davFetch } from "./davFetch";
 import type {
   CalendarProvider,
   CalendarProviderType,
@@ -36,6 +37,7 @@ export class CalDAVProvider implements CalendarProvider {
       credentials: { username, password },
       authMethod: "Basic",
       defaultAccountType: "caldav",
+      fetch: davFetch,
     });
 
     await this.client.login();

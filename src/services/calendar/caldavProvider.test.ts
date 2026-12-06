@@ -1,4 +1,6 @@
 import { CalDAVProvider } from "./caldavProvider";
+import { DAVClient } from "tsdav";
+import { davFetch } from "./davFetch";
 
 const MOCK_ICAL_DATA =
   "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test-uid\r\nSUMMARY:Test Event\r\nDTSTART:20240101T100000Z\r\nDTEND:20240101T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
@@ -41,6 +43,14 @@ describe("CalDAVProvider", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     provider = new CalDAVProvider("acc-1");
+  });
+
+  it("routes CalDAV traffic through the Tauri HTTP fetch (not the CSP/CORS-bound webview fetch)", async () => {
+    mockFetchCalendars.mockResolvedValue([]);
+    await provider.listCalendars();
+    expect(vi.mocked(DAVClient)).toHaveBeenCalledWith(
+      expect.objectContaining({ fetch: davFetch, serverUrl: "https://caldav.example.com" }),
+    );
   });
 
   describe("listCalendars", () => {

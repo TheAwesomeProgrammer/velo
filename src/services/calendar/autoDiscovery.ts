@@ -1,3 +1,4 @@
+import { davFetch } from "./davFetch";
 interface CalDavPreset {
   name: string;
   domains: string[];
@@ -151,6 +152,7 @@ export async function testCalDavConnection(
       credentials: { username, password },
       authMethod: "Basic",
       defaultAccountType: "caldav",
+      fetch: davFetch,
     });
 
     await client.login();
