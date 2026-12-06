@@ -282,6 +282,22 @@ describe("syncManager", () => {
     });
   });
 
+  describe("calendar independence", () => {
+    it("still syncs the calendar when the mail sync fails", async () => {
+      const pf = await import("../calendar/providerFactory");
+      const listCalendars = vi.fn().mockResolvedValue([]);
+      vi.mocked(pf.hasCalendarSupport).mockResolvedValueOnce(true);
+      vi.mocked(pf.getCalendarProvider).mockResolvedValueOnce({ type: "caldav", listCalendars } as never);
+      mockGetAccount.mockResolvedValue(makeImapAccount("cal1", "imap-synced-1"));
+      mockImapDeltaSync.mockRejectedValueOnce(new Error("All folders failed to sync: X"));
+
+      await syncAccount("cal1");
+      await wait(10);
+
+      expect(listCalendars).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("IMAP new-mail notifications", () => {
     it("notifies for new inbox messages found by delta sync", async () => {
       mockGetAccount.mockResolvedValue(makeImapAccount("imap1", "imap-synced-1"));

@@ -865,7 +865,17 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
   // Handle new folders: search for UIDs then fetch in chunks
   let consecutiveFailures = 0;
   const deltaFolderErrors: string[] = [];
+  /** Folders we actually tried to sync this pass (to tell "some failed" from "all failed"). */
+  let foldersAttempted = 0;
   for (const folder of newFolders) {
+    // Same rule as the initial sync: empty / non-selectable folders (e.g. a
+    // \Noselect parent such as "Sorted" in "Sorted.Productivity", which
+    // reports exists=0) have nothing to sync. Without this, every delta sync
+    // tried to SELECT them, failed, and - when no new mail arrived - the
+    // whole account sync was reported as failed.
+    if (folder.exists === 0) continue;
+    foldersAttempted++;
+
     // Circuit breaker: skip remaining new folders after too many failures
     if (consecutiveFailures >= CIRCUIT_BREAKER_MAX_FAILURES) {
       console.warn(
@@ -967,6 +977,8 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
           }
         } catch (folderErr) {
           console.error(`[imapSync] Per-folder check failed for ${folder.path}:`, folderErr);
+          foldersAttempted++;
+          deltaFolderErrors.push(`${folder.path}: ${String(folderErr)}`);
         }
       }
     }
@@ -977,6 +989,7 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
       const deltaResult = deltaResultMap.get(folder.raw_path);
 
       if (!deltaResult) continue;
+      foldersAttempted++;
 
       try {
         if (deltaResult.uidvalidity_changed) {
@@ -1061,8 +1074,19 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
     }
   }
 
-  // If no new messages found and every folder errored, propagate the error
-  if (allThreadable.length === 0 && deltaFolderErrors.length > 0) {
+  if (deltaFolderErrors.length > 0) {
+    console.warn(
+      `[imapSync] Delta sync: ${deltaFolderErrors.length}/${foldersAttempted} folders failed for ${accountId}`,
+    );
+  }
+
+  // Only fail the account sync if EVERY folder we tried errored. A single
+  // broken folder must not mark the whole account (and its calendar) as failed.
+  if (
+    allThreadable.length === 0 &&
+    deltaFolderErrors.length > 0 &&
+    deltaFolderErrors.length >= foldersAttempted
+  ) {
     throw new Error(`All folders failed to sync: ${deltaFolderErrors[0]}`);
   }
 

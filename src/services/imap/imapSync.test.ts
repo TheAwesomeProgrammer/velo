@@ -833,4 +833,32 @@ describe("imapDeltaSync new-inbox-mail detection (notifications)", () => {
 
     expect(result.newInboxMessages).toEqual([]);
   });
+
+  it("skips empty / non-selectable new folders instead of failing the sync", async () => {
+    setup([{ path: "INBOX", lastUid: 100 }], {});
+    vi.mocked(imapListFolders).mockResolvedValue([
+      createMockImapFolder({ path: "INBOX", raw_path: "INBOX", exists: 10 }),
+      createMockImapFolder({ path: "Sorted", raw_path: "Sorted", exists: 0 }),
+    ]);
+    vi.mocked(imapSearchFolder).mockRejectedValue("SELECT Sorted failed: [NONEXISTENT] Mailbox doesn't exist");
+
+    const result = await imapDeltaSync("acc-1");
+
+    expect(result.messages).toEqual([]);
+    expect(imapSearchFolder).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the whole account when only some folders error", async () => {
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Broken", lastUid: null }], {});
+    vi.mocked(imapSearchFolder).mockRejectedValue("SELECT Broken failed: Mailbox doesn't exist");
+
+    await expect(imapDeltaSync("acc-1")).resolves.toEqual({ messages: [], newInboxMessages: [] });
+  });
+
+  it("still fails when every attempted folder errors", async () => {
+    setup([{ path: "Broken", lastUid: null }], {});
+    vi.mocked(imapSearchFolder).mockRejectedValue("SELECT Broken failed: Mailbox doesn't exist");
+
+    await expect(imapDeltaSync("acc-1")).rejects.toThrow("All folders failed to sync");
+  });
 });

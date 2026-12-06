@@ -265,6 +265,12 @@ async function syncAccountInternal(accountId: string): Promise<void> {
     const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
     console.error(`[syncManager] Sync failed for account ${accountId}:`, message);
     statusCallback?.(accountId, "error", undefined, message);
+
+    // Calendar sync is independent of mail sync — still attempt it so an
+    // IMAP problem never blocks CalDAV events (no-op without calendar support).
+    syncCalendarForAccount(accountId).catch((calErr) => {
+      console.warn(`[syncManager] Calendar sync error for ${accountId}:`, calErr);
+    });
   }
 }
 
