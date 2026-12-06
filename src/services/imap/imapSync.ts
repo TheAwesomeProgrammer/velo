@@ -820,11 +820,21 @@ export async function imapInitialSync(
 // Delta sync
 // ---------------------------------------------------------------------------
 
+export interface ImapDeltaSyncResult extends SyncResult {
+  /**
+   * Unread messages that newly arrived in the INBOX since the previous sync
+   * (only from folders that already had saved UID state, so the initial
+   * historical sync and newly discovered folders never count as "new").
+   * Used to fire desktop notifications.
+   */
+  newInboxMessages: ParsedMessage[];
+}
+
 /**
  * Perform delta sync for an IMAP account.
  * Fetches only new messages since the last sync using stored UID state.
  */
-export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<SyncResult> {
+export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<ImapDeltaSyncResult> {
   const account = await getAccount(accountId);
   if (!account) {
     throw new Error(`Account ${accountId} not found`);
@@ -845,6 +855,8 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
   const allParsed = new Map<string, ParsedMessage>();
   const allThreadable: ThreadableMessage[] = [];
   const allImapMsgs = new Map<string, ImapMessage>();
+  // Local IDs of unread messages that newly arrived in the INBOX (notification candidates)
+  const newInboxIds = new Set<string>();
 
   // Separate folders into new (no saved state) vs existing (have saved state)
   const newFolders = syncableFolders.filter((f) => !syncStateMap.has(f.raw_path));
@@ -1015,6 +1027,10 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
           deltaResult.new_uids,
         );
 
+        // Only folders that completed a previous sync (last_uid > 0) can
+        // yield "new mail" — otherwise this is effectively a first sync.
+        const notifyFromFolder = folderMapping.labelId === "INBOX" && savedState.last_uid > 0;
+
         for (const msg of messages) {
           const { parsed, threadable } = imapMessageToParsedMessage(
             msg,
@@ -1024,6 +1040,9 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
           allParsed.set(parsed.id, parsed);
           allThreadable.push(threadable);
           allImapMsgs.set(parsed.id, msg);
+          if (notifyFromFolder && !msg.is_read && msg.uid > savedState.last_uid) {
+            newInboxIds.add(parsed.id);
+          }
         }
 
         await upsertFolderSyncState({
@@ -1048,7 +1067,7 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
   }
 
   if (allThreadable.length === 0) {
-    return { messages: [] };
+    return { messages: [], newInboxMessages: [] };
   }
 
   // Build RFC Message-ID → labels map for cross-folder label merging
@@ -1081,5 +1100,8 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
   // Update sync state timestamp
   await updateAccountSyncState(accountId, `imap-synced-${Date.now()}`);
 
-  return { messages: storedMessages };
+  return {
+    messages: storedMessages,
+    newInboxMessages: storedMessages.filter((m) => newInboxIds.has(m.id)),
+  };
 }

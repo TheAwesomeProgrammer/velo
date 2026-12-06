@@ -64,7 +64,7 @@ vi.mock("../db/pendingOperations", () => ({
   getPendingOpsForResource: vi.fn(() => []),
 }));
 
-import { imapMessageToParsedMessage, imapInitialSync, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
+import { imapMessageToParsedMessage, imapInitialSync, imapDeltaSync, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
 import {
   createMockImapMessage,
   createMockImapAccount,
@@ -72,7 +72,8 @@ import {
   createMockImapFolderStatus,
   createMockImapFetchResult,
 } from "@/test/mocks";
-import { imapListFolders, imapSearchFolder, imapFetchMessages } from "./tauriCommands";
+import { imapListFolders, imapSearchFolder, imapFetchMessages, imapDeltaCheck } from "./tauriCommands";
+import { getAllFolderSyncStates } from "../db/folderSyncState";
 import { getAccount } from "../db/accounts";
 import { withTransaction } from "../db/connection";
 import { upsertMessage, updateMessageThreadIds } from "../db/messages";
@@ -744,5 +745,92 @@ describe("imapInitialSync — placeholder cleanup", () => {
     // Threading should merge the two messages into one thread,
     // so at least one placeholder thread (the one not chosen as thread ID) should be deleted
     expect(mockDeleteThread).toHaveBeenCalled();
+  });
+});
+
+
+describe("imapDeltaSync new-inbox-mail detection (notifications)", () => {
+  const now = () => Math.floor(Date.now() / 1000);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getAccount).mockResolvedValue(createMockImapAccount({ id: "acc-1" }));
+  });
+
+  function setup(
+    folders: { path: string; lastUid: number | null }[],
+    newMessages: Record<string, ReturnType<typeof createMockImapMessage>[]>,
+  ) {
+    vi.mocked(imapListFolders).mockResolvedValue(
+      folders.map((f) => createMockImapFolder({ path: f.path, raw_path: f.path, exists: 10 })),
+    );
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue(
+      folders
+        .filter((f) => f.lastUid !== null)
+        .map((f) => ({
+          account_id: "acc-1",
+          folder_path: f.path,
+          uidvalidity: 1,
+          last_uid: f.lastUid!,
+          modseq: null,
+          last_sync_at: now(),
+        })),
+    );
+    vi.mocked(imapDeltaCheck).mockImplementation(async (_cfg, reqs) =>
+      reqs.map((r) => ({
+        folder: r.folder,
+        uidvalidity: 1,
+        new_uids: (newMessages[r.folder] ?? []).map((m) => m.uid),
+        uidvalidity_changed: false,
+      })),
+    );
+    vi.mocked(imapSearchFolder).mockImplementation(async (_cfg, folder) => ({
+      uids: (newMessages[folder] ?? []).map((m) => m.uid),
+      folder_status: createMockImapFolderStatus({ uidvalidity: 1 }),
+    }));
+    vi.mocked(imapFetchMessages).mockImplementation(async (_cfg, folder, uids) =>
+      createMockImapFetchResult((newMessages[folder] ?? []).filter((m) => uids.includes(m.uid))),
+    );
+  }
+
+  it("reports unread messages that arrived in INBOX since the last sync", async () => {
+    const unread = createMockImapMessage({ uid: 101, folder: "INBOX", message_id: "<n1@t>", subject: "New one", is_read: false, date: now() });
+    const read = createMockImapMessage({ uid: 102, folder: "INBOX", message_id: "<n2@t>", subject: "Read on phone", is_read: true, date: now() });
+    setup([{ path: "INBOX", lastUid: 100 }], { INBOX: [unread, read] });
+
+    const result = await imapDeltaSync("acc-1");
+
+    expect(result.messages).toHaveLength(2);
+    expect(result.newInboxMessages.map((m) => m.subject)).toEqual(["New one"]);
+    expect(result.newInboxMessages[0]!.threadId).not.toBe("");
+  });
+
+  it("does not report new mail in non-inbox folders", async () => {
+    const sent = createMockImapMessage({ uid: 5, folder: "Sent", message_id: "<s1@t>", is_read: false, date: now() });
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Sent", lastUid: 4 }], { Sent: [sent] });
+
+    const result = await imapDeltaSync("acc-1");
+
+    expect(result.messages).toHaveLength(1);
+    expect(result.newInboxMessages).toEqual([]);
+  });
+
+  it("does not report mail from a folder without previous sync state (first sync)", async () => {
+    const old = createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "<o1@t>", is_read: false, date: now() });
+    setup([{ path: "INBOX", lastUid: null }], { INBOX: [old] });
+
+    const result = await imapDeltaSync("acc-1");
+
+    expect(result.messages).toHaveLength(1);
+    expect(result.newInboxMessages).toEqual([]);
+  });
+
+  it("does not report mail when the folder had last_uid 0 (never completed a sync)", async () => {
+    const old = createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "<o2@t>", is_read: false, date: now() });
+    setup([{ path: "INBOX", lastUid: 0 }], { INBOX: [old] });
+
+    const result = await imapDeltaSync("acc-1");
+
+    expect(result.newInboxMessages).toEqual([]);
   });
 });

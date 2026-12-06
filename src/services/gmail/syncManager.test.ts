@@ -45,6 +45,9 @@ vi.mock("../db/calendarEvents", () => ({
   upsertCalendarEvent: vi.fn(),
   deleteEventByRemoteId: vi.fn(),
 }));
+vi.mock("../imap/imapNotifications", () => ({
+  notifyNewImapMessages: vi.fn().mockResolvedValue(0),
+}));
 
 // Import after mocks
 import {
@@ -57,11 +60,28 @@ import {
 import { getAccount } from "../db/accounts";
 import { getGmailClient } from "./tokenManager";
 import { initialSync, deltaSync } from "./sync";
+import { imapInitialSync, imapDeltaSync } from "../imap/imapSync";
+import { notifyNewImapMessages } from "../imap/imapNotifications";
 
 const mockGetAccount = vi.mocked(getAccount);
 const mockGetGmailClient = vi.mocked(getGmailClient);
 const mockInitialSync = vi.mocked(initialSync);
 const mockDeltaSync = vi.mocked(deltaSync);
+const mockImapInitialSync = vi.mocked(imapInitialSync);
+const mockImapDeltaSync = vi.mocked(imapDeltaSync);
+const mockNotifyNewImap = vi.mocked(notifyNewImapMessages);
+
+function makeImapAccount(id: string, historyId: string | null = null) {
+  return {
+    ...makeGmailAccount(id, historyId),
+    email: `${id}@example.com`,
+    provider: "imap" as const,
+    imap_host: "imap.example.com",
+    imap_port: 993,
+    imap_security: "ssl",
+    auth_method: "password",
+  };
+}
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -212,35 +232,103 @@ describe("syncManager", () => {
       expect(mockDeltaSync).not.toHaveBeenCalled();
     });
 
-    it("without the fix, new account sync would be blocked by existing account sync", async () => {
-      const existingAccount = makeGmailAccount("existing", "100");
-      const newAccount = makeGmailAccount("new-acc");
-
-      // Track the order of sync calls
-      const syncOrder: string[] = [];
-
+    it("a slow account does not block other accounts (parallel sync)", async () => {
+      const slow = makeGmailAccount("slow", "100");
+      const fast = makeGmailAccount("fast", "200");
       mockGetAccount.mockImplementation(async (id: string) => {
-        if (id === "existing") return existingAccount;
-        if (id === "new-acc") return newAccount;
+        if (id === "slow") return slow;
+        if (id === "fast") return fast;
         return null;
       });
 
+      let releaseSlow!: () => void;
+      const order: string[] = [];
+      mockDeltaSync.mockImplementation(async (_client, accountId) => {
+        if (accountId === "slow") {
+          await new Promise<void>((r) => (releaseSlow = r));
+        }
+        order.push(accountId);
+      });
+
+      const all = triggerSync(["slow", "fast"]);
+      await wait(20);
+      // fast finished while slow is still running
+      expect(order).toEqual(["fast"]);
+      releaseSlow();
+      await all;
+      expect(order).toEqual(["fast", "slow"]);
+    });
+  });
+
+  describe("per-account de-duplication", () => {
+    it("coalesces repeated requests for an account that is already syncing into one re-run", async () => {
+      mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
+      let release!: () => void;
+      let calls = 0;
       mockDeltaSync.mockImplementation(async () => {
-        syncOrder.push("delta-existing");
-      });
-      mockInitialSync.mockImplementation(async () => {
-        syncOrder.push("initial-new");
+        calls++;
+        if (calls === 1) await new Promise<void>((r) => (release = r));
       });
 
-      // Old behavior: startBackgroundSync first (with immediate sync), then syncAccount
-      // This would queue new-acc behind existing account's delta sync
-      startBackgroundSync(["existing", "new-acc"]);
+      const p1 = syncAccount("a1");
+      await wait(5);
+      const p2 = syncAccount("a1");
+      const p3 = syncAccount("a1");
+      release();
+      await Promise.all([p1, p2, p3]);
 
-      // Wait for both to complete
-      await wait(50);
+      // initial run + exactly one coalesced follow-up
+      expect(mockDeltaSync).toHaveBeenCalledTimes(2);
+    });
+  });
 
-      // existing account's delta sync ran BEFORE new account's initial sync
-      expect(syncOrder).toEqual(["delta-existing", "initial-new"]);
+  describe("IMAP new-mail notifications", () => {
+    it("notifies for new inbox messages found by delta sync", async () => {
+      mockGetAccount.mockResolvedValue(makeImapAccount("imap1", "imap-synced-1"));
+      const newMsg = { id: "m1", threadId: "t1", subject: "Hello", labelIds: ["INBOX", "UNREAD"] };
+      mockImapDeltaSync.mockResolvedValue({
+        messages: [newMsg],
+        newInboxMessages: [newMsg],
+      } as never);
+
+      await syncAccount("imap1");
+
+      expect(mockNotifyNewImap).toHaveBeenCalledWith("imap1", [newMsg]);
+    });
+
+    it("does not notify during the initial (historical) sync", async () => {
+      mockGetAccount.mockResolvedValue(makeImapAccount("imap2", null));
+      mockImapInitialSync.mockResolvedValue({ messages: [] });
+
+      await syncAccount("imap2");
+
+      expect(mockImapInitialSync).toHaveBeenCalledTimes(1);
+      expect(mockNotifyNewImap).not.toHaveBeenCalled();
+    });
+
+    it("does not notify when delta sync found nothing new", async () => {
+      mockGetAccount.mockResolvedValue(makeImapAccount("imap3", "imap-synced-1"));
+      mockImapDeltaSync.mockResolvedValue({ messages: [], newInboxMessages: [] } as never);
+      vi.mocked((await import("../db/threads")).getThreadCountForAccount).mockResolvedValue(10);
+
+      await syncAccount("imap3");
+
+      expect(mockNotifyNewImap).not.toHaveBeenCalled();
+    });
+
+    it("a notification failure does not fail the sync", async () => {
+      mockGetAccount.mockResolvedValue(makeImapAccount("imap4", "imap-synced-1"));
+      const newMsg = { id: "m1", threadId: "t1", labelIds: ["INBOX", "UNREAD"] };
+      mockImapDeltaSync.mockResolvedValue({ messages: [newMsg], newInboxMessages: [newMsg] } as never);
+      mockNotifyNewImap.mockRejectedValueOnce(new Error("notif broke"));
+
+      const statuses: string[] = [];
+      const unsub = onSyncStatus((_id, status) => statuses.push(status));
+      await syncAccount("imap4");
+      unsub();
+
+      expect(statuses).toContain("done");
+      expect(statuses).not.toContain("error");
     });
   });
 

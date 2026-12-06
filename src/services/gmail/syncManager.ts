@@ -10,6 +10,7 @@ import { ensureFreshToken } from "../oauth/oauthTokenManager";
 import { hasCalendarSupport, getCalendarProvider } from "../calendar/providerFactory";
 import { getVisibleCalendars, upsertCalendar, updateCalendarSyncToken } from "../db/calendars";
 import { upsertCalendarEvent, deleteEventByRemoteId } from "../db/calendarEvents";
+import { notifyNewImapMessages } from "../imap/imapNotifications";
 
 const SYNC_INTERVAL_MS = 60_000; // 60 seconds — delta syncs are lightweight (single API call when idle)
 
@@ -23,8 +24,15 @@ function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done"
 }
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
-let syncPromise: Promise<void> | null = null;
-let pendingAccountIds: string[] | null = null;
+
+/**
+ * Per-account in-flight sync. Accounts sync independently and in parallel,
+ * so one huge (or stalled) mailbox never blocks the others. DB writes are
+ * serialised centrally in db/connection.ts, so parallel syncs are safe.
+ */
+const inFlight = new Map<string, Promise<void>>();
+/** Accounts that were requested again while already syncing. */
+const rerunRequested = new Set<string>();
 
 export type SyncStatusCallback = (
   accountId: string,
@@ -100,6 +108,16 @@ async function syncImapAccount(accountId: string): Promise<void> {
   if (account.history_id) {
     // Delta sync — IMAP uses folder-level UID tracking
     const result = await imapDeltaSync(accountId, syncDays);
+
+    // Desktop notifications for newly arrived inbox mail (never for the
+    // initial historical sync, which takes the other branch below).
+    if (result.newInboxMessages?.length) {
+      try {
+        await notifyNewImapMessages(accountId, result.newInboxMessages);
+      } catch (err) {
+        console.warn(`[syncManager] Failed to send IMAP notifications for ${accountId}:`, err);
+      }
+    }
 
     // Recovery: if delta sync found nothing new but the DB has no threads,
     // the previous initial sync likely failed or stored data incorrectly.
@@ -250,33 +268,33 @@ async function syncAccountInternal(accountId: string): Promise<void> {
   }
 }
 
-async function runSync(accountIds: string[]): Promise<void> {
-  if (syncPromise) {
-    // Queue these accounts, merging with any already-pending IDs
-    const existing = new Set(pendingAccountIds ?? []);
-    for (const id of accountIds) existing.add(id);
-    pendingAccountIds = [...existing];
-    return syncPromise;
+function syncOne(accountId: string): Promise<void> {
+  const existing = inFlight.get(accountId);
+  if (existing) {
+    // Already syncing — coalesce into a single follow-up run so changes made
+    // meanwhile are still picked up, without stacking duplicate syncs.
+    rerunRequested.add(accountId);
+    return existing;
   }
 
-  syncPromise = (async () => {
+  const run = (async () => {
     try {
-      for (const id of accountIds) {
-        await syncAccountInternal(id);
+      await syncAccountInternal(accountId);
+      while (rerunRequested.delete(accountId)) {
+        await syncAccountInternal(accountId);
       }
     } finally {
-      syncPromise = null;
-    }
-
-    // Drain the queue — if something was queued while we were syncing, run it now
-    if (pendingAccountIds) {
-      const queued = pendingAccountIds;
-      pendingAccountIds = null;
-      await runSync(queued);
+      inFlight.delete(accountId);
     }
   })();
+  inFlight.set(accountId, run);
+  return run;
+}
 
-  return syncPromise;
+async function runSync(accountIds: string[]): Promise<void> {
+  // syncAccountInternal never rejects (errors are reported via statusCallback),
+  // but use allSettled so one account can never block or fail the others.
+  await Promise.allSettled([...new Set(accountIds)].map((id) => syncOne(id)));
 }
 
 /**
