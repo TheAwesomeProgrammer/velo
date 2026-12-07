@@ -49,7 +49,20 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
   searchQuery: "",
   searchThreadIds: null,
 
-  setThreads: (threads) => set({ threads, threadMap: new Map(threads.map((t) => [t.id, t])) }),
+  // Thread ids are React keys in the list, so they must be unique. Duplicates
+  // (e.g. a page appended by loadMore after new mail shifted the offset, or a
+  // thread whose latest messages share a timestamp) make React leave "ghost"
+  // rows in the DOM that ignore clicks and right-clicks. Keep the first copy.
+  setThreads: (threads) => {
+    const threadMap = new Map<string, Thread>();
+    const unique: Thread[] = [];
+    for (const t of threads) {
+      if (threadMap.has(t.id)) continue;
+      threadMap.set(t.id, t);
+      unique.push(t);
+    }
+    set({ threads: unique, threadMap });
+  },
   selectThread: (selectedThreadId) => set({ selectedThreadId, selectedThreadIds: new Set() }),
   toggleThreadSelection: (id) =>
     set((state) => {

@@ -9,7 +9,7 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 vi.mock("@/services/db/connection", () => ({ getDb: vi.fn() }));
 
 import { getDb } from "@/services/db/connection";
-import { getUnifiedInboxThreads } from "./threads";
+import { getThreadsForAccount, getUnifiedInboxThreads } from "./threads";
 
 interface SqliteStatement {
   all: (...params: unknown[]) => unknown[];
@@ -115,5 +115,31 @@ describe.skipIf(!sqlite)("getUnifiedInboxThreads (real SQLite)", () => {
   it("includes a third account only when requested", async () => {
     const rows = await getUnifiedInboxThreads(["acc-a", "acc-b", "acc-c"], null);
     expect(rows.map((r) => r.id)).toContain("c1");
+  });
+});
+
+describe.skipIf(!sqlite)("getThreadsForAccount without a label (All Mail, real SQLite)", () => {
+  let db: SqliteDatabase;
+
+  beforeAll(() => {
+    vi.mocked(getDb).mockImplementation(async () => ({
+      select: async (sql: string, params: unknown[] = []) =>
+        db.prepare(sql.replace(/\$(\d+)/g, "?$1")).all(...params),
+      execute: async () => ({ rowsAffected: 0 }),
+    }) as unknown as Awaited<ReturnType<typeof getDb>>);
+  });
+
+  beforeEach(() => {
+    db = new sqlite!.DatabaseSync(":memory:");
+    db.exec(SCHEMA);
+    seed(db);
+  });
+
+  it("returns a thread once even when its latest messages share a timestamp", async () => {
+    // Second message with the same date as the latest one (e.g. two mails
+    // delivered in the same second) used to duplicate the row.
+    db.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)").all("m-acc-a-a2-bis", "acc-a", "a2", "Sender a2", "a2@example.com", 400);
+    const rows = await getThreadsForAccount("acc-a");
+    expect(rows.map((r) => r.id)).toEqual(["a3", "dup", "a2", "a1"]);
   });
 });

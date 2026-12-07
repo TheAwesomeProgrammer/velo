@@ -366,6 +366,18 @@ pub async fn fetch_message_body(
     parse_message(&parser, raw, uid, folder, raw_size, is_read, is_starred, is_draft, None)
 }
 
+/// Search query for UIDs above `last_uid`.
+///
+/// The `UID` search key is required: a bare `N:*` passed to `UID SEARCH` is a
+/// *message sequence-number* set (RFC 3501 §6.4.4), not a UID range. Once a
+/// mailbox's UIDs run ahead of its message count (any mailbox that has ever
+/// had mail deleted/moved), `<last_uid+1>:*` lies beyond the last sequence
+/// number and the server returns nothing, so new mail was silently never
+/// fetched by delta sync.
+pub(crate) fn new_uids_search_query(last_uid: u32) -> String {
+    format!("UID {}:*", last_uid.saturating_add(1))
+}
+
 /// Get UIDs of messages newer than `last_uid`.
 pub async fn fetch_new_uids(
     session: &mut ImapSession,
@@ -377,7 +389,7 @@ pub async fn fetch_new_uids(
         .map_err(|_| format!("SELECT {folder} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
         .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
 
-    let query = format!("{}:*", last_uid + 1);
+    let query = new_uids_search_query(last_uid);
     let uids = tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&query))
         .await
         .map_err(|_| format!("UID SEARCH timed out after {}s — check your server settings or network connection", IMAP_SEARCH_TIMEOUT.as_secs()))?
@@ -715,7 +727,7 @@ pub async fn delta_check_folders(
         }
 
         // UID SEARCH for messages newer than last_uid
-        let query = format!("{}:*", req.last_uid + 1);
+        let query = new_uids_search_query(req.last_uid);
         let new_uids = match tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&query)).await {
             Ok(Ok(uids)) => {
                 let mut result: Vec<u32> = uids.into_iter().filter(|&u| u > req.last_uid).collect();
@@ -1832,5 +1844,21 @@ fn format_address_list(addr: Option<&mail_parser::Address>) -> Option<String> {
         None
     } else {
         Some(parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod new_uids_query_tests {
+    use super::new_uids_search_query;
+
+    #[test]
+    fn uses_uid_search_key_not_sequence_set() {
+        assert_eq!(new_uids_search_query(32085), "UID 32086:*");
+        assert_eq!(new_uids_search_query(0), "UID 1:*");
+    }
+
+    #[test]
+    fn does_not_overflow_at_max_uid() {
+        assert_eq!(new_uids_search_query(u32::MAX), format!("UID {}:*", u32::MAX));
     }
 }

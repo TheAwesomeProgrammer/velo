@@ -58,6 +58,17 @@ describe("threadStore", () => {
     expect(useThreadStore.getState().threads).toHaveLength(2);
   });
 
+  it("drops duplicate thread ids (first copy wins) so list keys stay unique", () => {
+    // e.g. loadMore appending a page that overlaps the current one
+    const dupe = { ...mockThread, subject: "later copy" };
+    useThreadStore.getState().setThreads([mockThread, mockThread2, dupe]);
+    const { threads, threadMap } = useThreadStore.getState();
+    expect(threads.map((t) => t.id)).toEqual(["thread-1", "thread-2"]);
+    expect(threads[0]).toBe(mockThread);
+    expect(threadMap.get("thread-1")).toBe(mockThread);
+    expect(threadMap.size).toBe(2);
+  });
+
   it("should select a thread", () => {
     useThreadStore.getState().setThreads([mockThread]);
     useThreadStore.getState().selectThread("thread-1");
