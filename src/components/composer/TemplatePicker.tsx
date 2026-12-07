@@ -10,8 +10,9 @@ interface TemplatePickerProps {
 }
 
 export function TemplatePicker({ editor }: TemplatePickerProps) {
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
-  const { mode, subject, setSubject } = useComposerStore();
+  const globalActiveAccountId = useAccountStore((s) => s.activeAccountId);
+  const { mode, subject, setSubject, accountId: composerAccountId } = useComposerStore();
+  const activeAccountId = composerAccountId ?? globalActiveAccountId;
   const [templates, setTemplates] = useState<DbTemplate[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);

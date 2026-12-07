@@ -30,6 +30,11 @@ interface UIState {
   colorTheme: ColorThemeId;
   sendAndArchive: boolean;
   inboxViewMode: InboxViewMode;
+  /**
+   * Cross-account "All inboxes" sidebar entry. Distinct from inboxViewMode,
+   * which only controls category tabs within one account's inbox.
+   */
+  allAccountsInbox: boolean;
   taskSidebarVisible: boolean;
   sidebarNavConfig: SidebarNavItem[] | null;
   reduceMotion: boolean;
@@ -51,6 +56,7 @@ interface UIState {
   setColorTheme: (theme: ColorThemeId) => void;
   setSendAndArchive: (enabled: boolean) => void;
   setInboxViewMode: (mode: InboxViewMode) => void;
+  setAllAccountsInbox: (enabled: boolean) => void;
   toggleTaskSidebar: () => void;
   setTaskSidebarVisible: (visible: boolean) => void;
   setSidebarNavConfig: (config: SidebarNavItem[]) => void;
@@ -75,6 +81,7 @@ export const useUIStore = create<UIState>((set) => ({
   colorTheme: "indigo",
   sendAndArchive: false,
   inboxViewMode: "unified",
+  allAccountsInbox: true,
   taskSidebarVisible: false,
   sidebarNavConfig: null,
   reduceMotion: false,
@@ -136,6 +143,10 @@ export const useUIStore = create<UIState>((set) => ({
   setInboxViewMode: (inboxViewMode) => {
     setSetting("inbox_view_mode", inboxViewMode).catch(() => {});
     set({ inboxViewMode });
+  },
+  setAllAccountsInbox: (allAccountsInbox) => {
+    setSetting("all_accounts_inbox", String(allAccountsInbox)).catch(() => {});
+    set({ allAccountsInbox });
   },
   toggleTaskSidebar: () =>
     set((state) => {

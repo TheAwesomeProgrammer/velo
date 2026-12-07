@@ -85,6 +85,67 @@ export async function getThreadsForCategory(
   );
 }
 
+/**
+ * Inbox threads from several accounts in one list (the "All inboxes" view),
+ * newest first. Pinned threads stay on top, as in the per-account views.
+ *
+ * `category` filters like getThreadsForCategory: null or "All" = whole inbox,
+ * "Primary" also includes uncategorized threads.
+ *
+ * IMAP thread ids are derived from the root Message-ID, so the same
+ * conversation delivered to two of the user's accounts has the same id in both.
+ * The UI keys threads by id, so such duplicates are collapsed to a single row
+ * (the copy with the newest activity, ties broken by account id).
+ */
+export async function getUnifiedInboxThreads(
+  accountIds: string[],
+  category: string | null = null,
+  limit = 50,
+  offset = 0,
+): Promise<DbThread[]> {
+  if (accountIds.length === 0) return [];
+  const db = await getDb();
+
+  const params: unknown[] = [...accountIds];
+  const accountPlaceholders = accountIds.map((_, i) => `$${i + 1}`).join(", ");
+
+  let categoryJoin = "";
+  let categoryWhere = "";
+  if (category && category !== "All") {
+    categoryJoin =
+      "LEFT JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id";
+    if (category === "Primary") {
+      categoryWhere = "AND (tc.category IS NULL OR tc.category = 'Primary')";
+    } else {
+      params.push(category);
+      categoryWhere = `AND tc.category = $${params.length}`;
+    }
+  }
+
+  params.push(limit);
+  const limitIdx = params.length;
+  params.push(offset);
+  const offsetIdx = params.length;
+
+  return db.select<DbThread[]>(
+    `SELECT * FROM (
+       SELECT t.*, m.from_name, m.from_address,
+         ROW_NUMBER() OVER (PARTITION BY t.id ORDER BY t.last_message_at DESC, t.account_id ASC) AS dup_rank
+       FROM threads t
+       INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
+       ${categoryJoin}
+       LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
+         AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
+       WHERE t.account_id IN (${accountPlaceholders}) AND tl.label_id = 'INBOX' ${categoryWhere}
+       GROUP BY t.account_id, t.id
+     )
+     WHERE dup_rank = 1
+     ORDER BY is_pinned DESC, last_message_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+    params,
+  );
+}
+
 export async function upsertThread(thread: {
   id: string;
   accountId: string;

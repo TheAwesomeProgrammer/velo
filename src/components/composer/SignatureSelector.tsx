@@ -7,7 +7,9 @@ import {
 } from "@/services/db/signatures";
 
 export function SignatureSelector() {
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const globalActiveAccountId = useAccountStore((s) => s.activeAccountId);
+  const composerAccountId = useComposerStore((s) => s.accountId);
+  const activeAccountId = composerAccountId ?? globalActiveAccountId;
   const isOpen = useComposerStore((s) => s.isOpen);
   const signatureId = useComposerStore((s) => s.signatureId);
   const setSignatureHtml = useComposerStore((s) => s.setSignatureHtml);

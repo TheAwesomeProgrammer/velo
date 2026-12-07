@@ -56,12 +56,15 @@ function buildForwardQuote(msg: { from_name: string | null; from_address: string
   return `<br><br>---------- Forwarded message ---------<br>From: ${msg.from_name ?? ""} &lt;${msg.from_address ?? ""}&gt;<br>Date: ${date}<br>Subject: ${msg.subject ?? ""}<br>To: ${msg.to_addresses ?? ""}<br><br>${msg.body_html ?? msg.body_text ?? ""}`;
 }
 
+/** Threads to snooze; accountIds maps thread id -> owning account (cross-account views). */
+type SnoozeTarget = { threadIds: string[]; accountId: string; accountIds?: Record<string, string> };
+
 export function ContextMenuPortal() {
   const menuType = useContextMenuStore((s) => s.menuType);
   const position = useContextMenuStore((s) => s.position);
   const data = useContextMenuStore((s) => s.data);
   const closeMenu = useContextMenuStore((s) => s.closeMenu);
-  const [snoozeTarget, setSnoozeTarget] = useState<{ threadIds: string[]; accountId: string } | null>(null);
+  const [snoozeTarget, setSnoozeTarget] = useState<SnoozeTarget | null>(null);
 
   if (!menuType) {
     if (snoozeTarget) {
@@ -69,7 +72,7 @@ export function ContextMenuPortal() {
         <SnoozeDialog
           onSnooze={async (until) => {
             for (const id of snoozeTarget.threadIds) {
-              await snoozeThread(snoozeTarget.accountId, id, until);
+              await snoozeThread(snoozeTarget.accountIds?.[id] ?? snoozeTarget.accountId, id, until);
               useThreadStore.getState().removeThread(id);
             }
             setSnoozeTarget(null);
@@ -104,7 +107,7 @@ export function ContextMenuPortal() {
         <SnoozeDialog
           onSnooze={async (until) => {
             for (const id of snoozeTarget.threadIds) {
-              await snoozeThread(snoozeTarget.accountId, id, until);
+              await snoozeThread(snoozeTarget.accountIds?.[id] ?? snoozeTarget.accountId, id, until);
               useThreadStore.getState().removeThread(id);
             }
             setSnoozeTarget(null);
@@ -201,16 +204,21 @@ function ThreadMenu({
   position: { x: number; y: number };
   data: Record<string, unknown>;
   onClose: () => void;
-  onSnooze: (target: { threadIds: string[]; accountId: string }) => void;
+  onSnooze: (target: SnoozeTarget) => void;
 }) {
   const threadId = data["threadId"] as string;
   const threads = useThreadStore((s) => s.threads);
   const selectedThreadIds = useThreadStore((s) => s.selectedThreadIds);
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const globalActiveAccountId = useAccountStore((s) => s.activeAccountId);
   const activeLabel = getActiveLabel();
   const labels = useLabelStore((s) => s.labels);
   const openComposer = useComposerStore((s) => s.openComposer);
   const [quickSteps, setQuickSteps] = useState<DbQuickStep[]>([]);
+
+  // Act on the right-clicked thread's own account. In the cross-account
+  // "All inboxes" view this can differ from the account switcher's selection.
+  const thread = threads.find((t) => t.id === threadId);
+  const activeAccountId = thread?.accountId || globalActiveAccountId;
 
   useEffect(() => {
     if (!activeAccountId) return;
@@ -226,7 +234,6 @@ function ThreadMenu({
     : [threadId];
   const isMulti = targetIds.length > 1;
 
-  const thread = threads.find((t) => t.id === threadId);
   if (!thread || !activeAccountId) {
     return <ContextMenu items={[]} position={position} onClose={onClose} />;
   }
@@ -234,6 +241,14 @@ function ThreadMenu({
   const isTrashView = activeLabel === "trash";
   const isDraftsView = activeLabel === "drafts";
   const isSpamView = activeLabel === "spam";
+
+  // Account owning each target thread (multi-select can span accounts).
+  const acct = (id: string): string =>
+    threads.find((t) => t.id === id)?.accountId || activeAccountId;
+  // Labels and quick steps belong to one account: only offer them when every
+  // target thread is in that account.
+  const allTargetsInLabelAccount = targetIds.every((id) => acct(id) === globalActiveAccountId);
+  const allTargetsInMenuAccount = targetIds.every((id) => acct(id) === activeAccountId);
 
   // For single thread: show current state. For multi: be generic
   const isRead = isMulti ? true : thread.isRead;
@@ -253,6 +268,7 @@ function ThreadMenu({
       bodyHtml: buildQuote(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
+      accountId: thread.accountId,
     });
   };
 
@@ -278,6 +294,7 @@ function ThreadMenu({
       bodyHtml: buildQuote(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
+      accountId: thread.accountId,
     });
   };
 
@@ -292,30 +309,31 @@ function ThreadMenu({
       bodyHtml: buildForwardQuote(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
+      accountId: thread.accountId,
     });
   };
 
   const handleArchive = async () => {
     for (const id of targetIds) {
-      await archiveThread(activeAccountId, id, []);
+      await archiveThread(acct(id), id, []);
     }
   };
 
   const handleDelete = async () => {
     for (const id of targetIds) {
       if (isTrashView) {
-        await permanentDeleteThread(activeAccountId, id, []);
-        await deleteThreadFromDb(activeAccountId, id);
+        await permanentDeleteThread(acct(id), id, []);
+        await deleteThreadFromDb(acct(id), id);
       } else if (isDraftsView) {
         useThreadStore.getState().removeThread(id);
         try {
-          const client = await getGmailClient(activeAccountId);
-          await deleteDraftsForThread(client, activeAccountId, id);
+          const client = await getGmailClient(acct(id));
+          await deleteDraftsForThread(client, acct(id), id);
         } catch (err) {
           console.error("Failed to delete drafts:", err);
         }
       } else {
-        await trashThread(activeAccountId, id, []);
+        await trashThread(acct(id), id, []);
       }
     }
   };
@@ -324,7 +342,7 @@ function ThreadMenu({
     for (const id of targetIds) {
       const t = threads.find((th) => th.id === id);
       if (!t) continue;
-      await markThreadRead(activeAccountId, id, [], !t.isRead);
+      await markThreadRead(acct(id), id, [], !t.isRead);
     }
   };
 
@@ -332,7 +350,7 @@ function ThreadMenu({
     for (const id of targetIds) {
       const t = threads.find((th) => th.id === id);
       if (!t) continue;
-      await starThread(activeAccountId, id, [], !t.isStarred);
+      await starThread(acct(id), id, [], !t.isStarred);
     }
   };
 
@@ -343,21 +361,25 @@ function ThreadMenu({
       const newPinned = !t.isPinned;
       useThreadStore.getState().updateThread(id, { isPinned: newPinned });
       if (newPinned) {
-        await pinThreadDb(activeAccountId, id);
+        await pinThreadDb(acct(id), id);
       } else {
-        await unpinThreadDb(activeAccountId, id);
+        await unpinThreadDb(acct(id), id);
       }
     }
   };
 
   const handleSpam = async () => {
     for (const id of targetIds) {
-      await spamThread(activeAccountId, id, [], !isSpamView);
+      await spamThread(acct(id), id, [], !isSpamView);
     }
   };
 
   const handleSnooze = () => {
-    onSnooze({ threadIds: [...targetIds], accountId: activeAccountId });
+    onSnooze({
+      threadIds: [...targetIds],
+      accountId: activeAccountId,
+      accountIds: Object.fromEntries(targetIds.map((id) => [id, acct(id)])),
+    });
   };
 
   const handleToggleMute = async () => {
@@ -366,10 +388,10 @@ function ThreadMenu({
       if (!t) continue;
       const newMuted = !t.isMuted;
       if (newMuted) {
-        await muteThreadDb(activeAccountId, id);
-        await archiveThread(activeAccountId, id, []);
+        await muteThreadDb(acct(id), id);
+        await archiveThread(acct(id), id, []);
       } else {
-        await unmuteThreadDb(activeAccountId, id);
+        await unmuteThreadDb(acct(id), id);
         useThreadStore.getState().updateThread(id, { isMuted: false });
       }
     }
@@ -407,12 +429,12 @@ function ThreadMenu({
       if (!t) continue;
       const hasLabel = t.labelIds.includes(labelId);
       if (hasLabel) {
-        await removeThreadLabel(activeAccountId, id, labelId);
+        await removeThreadLabel(acct(id), id, labelId);
         useThreadStore.getState().updateThread(id, {
           labelIds: t.labelIds.filter((l) => l !== labelId),
         });
       } else {
-        await addThreadLabel(activeAccountId, id, labelId);
+        await addThreadLabel(acct(id), id, labelId);
         useThreadStore.getState().updateThread(id, {
           labelIds: [...t.labelIds, labelId],
         });
@@ -421,7 +443,7 @@ function ThreadMenu({
   };
 
   // Build label submenu items
-  const labelItems: ContextMenuItem[] = labels.map((label) => {
+  const labelItems: ContextMenuItem[] = !allTargetsInLabelAccount ? [] : labels.map((label) => {
     // For single thread, show checkmark if label is applied
     const isApplied = !isMulti && thread.labelIds.includes(label.id);
     return {
@@ -542,13 +564,13 @@ function ThreadMenu({
         label: cat,
         action: async () => {
           for (const id of targetIds) {
-            await setThreadCategory(activeAccountId, id, cat, true);
+            await setThreadCategory(acct(id), id, cat, true);
           }
           window.dispatchEvent(new Event("velo-sync-done"));
         },
       })),
     },
-    ...(quickSteps.length > 0
+    ...(quickSteps.length > 0 && allTargetsInMenuAccount
       ? [
           { id: "sep-4", label: "", separator: true },
           {

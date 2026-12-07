@@ -58,7 +58,11 @@ export function Composer() {
   const setViewMode = useComposerStore((s) => s.setViewMode);
   const addAttachment = useComposerStore((s) => s.addAttachment);
 
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const globalActiveAccountId = useAccountStore((s) => s.activeAccountId);
+  const composerAccountId = useComposerStore((s) => s.accountId);
+  // Replies/forwards are sent from the thread's own account (matters in the
+  // cross-account "All inboxes" view); new messages use the active account.
+  const activeAccountId = composerAccountId ?? globalActiveAccountId;
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccount = accounts.find((a) => a.id === activeAccountId);
   const sendingRef = useRef(false);
@@ -102,7 +106,7 @@ export function Composer() {
           if (deleteFrom >= 0) {
             const state = useComposerStore.getState();
             const account = useAccountStore.getState().accounts.find(
-              (a) => a.id === useAccountStore.getState().activeAccountId,
+              (a) => a.id === (state.accountId ?? useAccountStore.getState().activeAccountId),
             );
             interpolateVariables(tmpl.body_html, {
               recipientEmail: state.to[0],
@@ -489,6 +493,14 @@ export function Composer() {
             selectedEmail={fromEmail ?? activeAccount?.email ?? ""}
             onChange={(alias) => setFromEmail(alias.email)}
           />
+          {aliases.length <= 1 && accounts.length > 1 && activeAccount && (
+            <div className="flex items-center gap-2" data-testid="composer-from-account">
+              <span className="text-xs text-text-tertiary w-8 shrink-0">From</span>
+              <span className="flex-1 text-sm text-text-secondary truncate">
+                {fromEmail ?? activeAccount.email}
+              </span>
+            </div>
+          )}
           <AddressInput label="To" addresses={to} onChange={setTo} />
           {showCcBcc ? (
             <>

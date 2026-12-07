@@ -9,7 +9,7 @@ vi.mock("@/services/db/connection", async (importOriginal) => {
 });
 
 import { getDb } from "@/services/db/connection";
-import { muteThread, unmuteThread, getMutedThreadIds, deleteAllThreadsForAccount } from "./threads";
+import { muteThread, unmuteThread, getMutedThreadIds, deleteAllThreadsForAccount, getUnifiedInboxThreads } from "./threads";
 import { createMockDb } from "@/test/mocks";
 
 const mockDb = createMockDb();
@@ -84,5 +84,56 @@ describe("threads service - mute", () => {
 
       expect(result.size).toBe(0);
     });
+  });
+});
+
+describe("threads service - getUnifiedInboxThreads", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getDb).mockResolvedValue(mockDb as unknown as Awaited<ReturnType<typeof getDb>>);
+  });
+
+  it("returns [] without querying when there are no accounts", async () => {
+    const result = await getUnifiedInboxThreads([], null);
+    expect(result).toEqual([]);
+    expect(mockDb.select).not.toHaveBeenCalled();
+  });
+
+  it("queries INBOX threads across all given accounts, newest first, with paging params last", async () => {
+    await getUnifiedInboxThreads(["acc-1", "acc-2", "acc-3"], null, 50, 100);
+
+    const [sql, params] = mockDb.select.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toContain("t.account_id IN ($1, $2, $3)");
+    expect(sql).toContain("tl.label_id = 'INBOX'");
+    expect(sql).not.toContain("thread_categories");
+    expect(sql).toContain("ORDER BY is_pinned DESC, last_message_at DESC");
+    expect(sql).toContain("LIMIT $4 OFFSET $5");
+    // duplicate thread ids across accounts are collapsed to one row
+    expect(sql).toContain("PARTITION BY t.id");
+    expect(sql).toContain("dup_rank = 1");
+    expect(params).toEqual(["acc-1", "acc-2", "acc-3", 50, 100]);
+  });
+
+  it("treats 'All' like no category", async () => {
+    await getUnifiedInboxThreads(["acc-1"], "All");
+    const [sql, params] = mockDb.select.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).not.toContain("thread_categories");
+    expect(params).toEqual(["acc-1", 50, 0]);
+  });
+
+  it("Primary includes uncategorized threads", async () => {
+    await getUnifiedInboxThreads(["acc-1", "acc-2"], "Primary");
+    const [sql, params] = mockDb.select.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toContain("LEFT JOIN thread_categories tc");
+    expect(sql).toContain("(tc.category IS NULL OR tc.category = 'Primary')");
+    expect(params).toEqual(["acc-1", "acc-2", 50, 0]);
+  });
+
+  it("filters other categories with a bound parameter", async () => {
+    await getUnifiedInboxThreads(["acc-1", "acc-2"], "Social", 25, 0);
+    const [sql, params] = mockDb.select.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toContain("tc.category = $3");
+    expect(sql).toContain("LIMIT $4 OFFSET $5");
+    expect(params).toEqual(["acc-1", "acc-2", "Social", 25, 0]);
   });
 });

@@ -1,4 +1,13 @@
 import { create } from "zustand";
+import { useThreadStore } from "./threadStore";
+
+/** Account owning a thread in the loaded thread list, if any. */
+function resolveThreadAccount(threadId: string | null): string | null {
+  if (!threadId) return null;
+  const state = useThreadStore.getState();
+  const thread = state.threadMap?.get(threadId) ?? state.threads?.find((t) => t.id === threadId);
+  return thread?.accountId ?? null;
+}
 
 export type ComposerMode = "new" | "reply" | "replyAll" | "forward";
 export type ComposerViewMode = "modal" | "fullpage";
@@ -33,6 +42,12 @@ export interface ComposerState {
   viewMode: ComposerViewMode;
   signatureHtml: string;
   signatureId: string | null;
+  /**
+   * Account the message is composed from. null = the active account. Set for
+   * replies/forwards so that, e.g. in the cross-account "All inboxes" view,
+   * the reply goes out from the account that received the thread.
+   */
+  accountId: string | null;
 
   openComposer: (opts?: {
     mode?: ComposerMode;
@@ -44,6 +59,7 @@ export interface ComposerState {
     threadId?: string | null;
     inReplyToMessageId?: string | null;
     draftId?: string | null;
+    accountId?: string | null;
   }) => void;
   closeComposer: () => void;
   setTo: (to: string[]) => void;
@@ -87,9 +103,11 @@ export const useComposerStore = create<ComposerState>((set) => ({
   isSaving: false,
   signatureHtml: "",
   signatureId: null,
+  accountId: null,
 
   openComposer: (opts) =>
     set({
+      accountId: opts?.accountId ?? resolveThreadAccount(opts?.threadId ?? null),
       isOpen: true,
       mode: opts?.mode ?? "new",
       to: opts?.to ?? [],
@@ -111,6 +129,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
     }),
   closeComposer: () =>
     set({
+      accountId: null,
       isOpen: false,
       mode: "new",
       to: [],

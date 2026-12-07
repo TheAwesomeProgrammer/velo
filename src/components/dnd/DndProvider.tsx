@@ -11,6 +11,8 @@ import {
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { addThreadLabel, removeThreadLabel } from "@/services/emailActions";
+import { getThreadAccountId } from "@/utils/threadAccount";
+import { ALL_INBOXES_LABEL } from "@/constants/unifiedInbox";
 
 // Map sidebar IDs to Gmail label IDs (same as EmailList)
 const LABEL_MAP: Record<string, string> = {
@@ -22,7 +24,12 @@ const LABEL_MAP: Record<string, string> = {
   spam: "SPAM",
   snoozed: "SNOOZED",
   all: "",
+  // Cross-account "All inboxes" view: its threads are inbox threads
+  [ALL_INBOXES_LABEL]: "INBOX",
 };
+
+/** Sidebar targets that exist in every account (as opposed to per-account user labels). */
+const SYSTEM_TARGETS = new Set(Object.keys(LABEL_MAP));
 
 export interface DragData {
   threadIds: string[];
@@ -93,16 +100,23 @@ export function DndProvider({ children }: DndProviderProps) {
     if (!change) return;
 
     try {
+      const moved: string[] = [];
       for (const threadId of dragData.threadIds) {
+        // Apply the change in the thread's own account (threads dragged from
+        // the cross-account "All inboxes" view can belong to any account).
+        const accountId: string = getThreadAccountId(threadId, activeAccountId) ?? activeAccountId;
+        // User labels in the sidebar belong to the active account only.
+        if (accountId !== activeAccountId && !SYSTEM_TARGETS.has(targetLabel)) continue;
         for (const labelId of change.addLabelIds) {
-          await addThreadLabel(activeAccountId, threadId, labelId);
+          await addThreadLabel(accountId, threadId, labelId);
         }
         for (const labelId of change.removeLabelIds) {
-          await removeThreadLabel(activeAccountId, threadId, labelId);
+          await removeThreadLabel(accountId, threadId, labelId);
         }
+        moved.push(threadId);
       }
       // Remove from current view
-      removeThreads(dragData.threadIds);
+      removeThreads(moved);
     } catch (err) {
       console.error("Failed to move threads:", err);
     }

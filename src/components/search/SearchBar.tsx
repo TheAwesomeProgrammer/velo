@@ -4,11 +4,15 @@ import { useAccountStore } from "@/stores/accountStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { InputDialog } from "@/components/ui/InputDialog";
+import { useActiveLabel } from "@/hooks/useRouteNavigation";
+import { ALL_INBOXES_LABEL } from "@/constants/unifiedInbox";
 import { Search, X, FolderPlus } from "lucide-react";
 
 export function SearchBar() {
   const searchQuery = useThreadStore((s) => s.searchQuery);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  // The cross-account "All inboxes" list filters search hits from every account
+  const searchAllAccounts = useActiveLabel() === ALL_INBOXES_LABEL;
   const inputRef = useRef<HTMLInputElement | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -33,7 +37,11 @@ export function SearchBar() {
 
       debounceRef.current = setTimeout(async () => {
         try {
-          const hits = await searchMessages(value, activeAccountId ?? undefined, 100);
+          const hits = await searchMessages(
+            value,
+            searchAllAccounts ? undefined : (activeAccountId ?? undefined),
+            searchAllAccounts ? 300 : 100,
+          );
           const threadIds = new Set(hits.map((h) => h.thread_id));
           useThreadStore.getState().setSearch(value, threadIds);
         } catch {
@@ -41,7 +49,7 @@ export function SearchBar() {
         }
       }, 200);
     },
-    [activeAccountId],
+    [activeAccountId, searchAllAccounts],
   );
 
   const handleClear = useCallback(() => {

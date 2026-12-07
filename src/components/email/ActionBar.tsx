@@ -1,7 +1,6 @@
 import { useState, useEffect } from "react";
 import type { Thread } from "@/stores/threadStore";
 import { useThreadStore } from "@/stores/threadStore";
-import { useAccountStore } from "@/stores/accountStore";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { archiveThread, trashThread, permanentDeleteThread, markThreadRead, starThread, spamThread } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
@@ -39,7 +38,9 @@ function Separator() {
 export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar }: ActionBarProps) {
   const updateThread = useThreadStore((s) => s.updateThread);
   const removeThread = useThreadStore((s) => s.removeThread);
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  // Always act on the thread's own account: in the cross-account "All inboxes"
+  // view it can differ from the account selected in the account switcher.
+  const accountId: string | null = thread.accountId || null;
   const activeLabel = useActiveLabel();
   const [showSnooze, setShowSnooze] = useState(false);
   const [showFollowUp, setShowFollowUp] = useState(false);
@@ -49,52 +50,52 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
 
   // Check if thread has an active follow-up reminder
   useEffect(() => {
-    if (!activeAccountId) return;
-    getFollowUpForThread(activeAccountId, thread.id)
+    if (!accountId) return;
+    getFollowUpForThread(accountId, thread.id)
       .then((r) => setHasFollowUp(r !== null))
       .catch(() => setHasFollowUp(false));
-  }, [activeAccountId, thread.id]);
+  }, [accountId, thread.id]);
 
   const handleToggleRead = async () => {
-    if (!activeAccountId) return;
-    await markThreadRead(activeAccountId, thread.id, [], !thread.isRead);
+    if (!accountId) return;
+    await markThreadRead(accountId, thread.id, [], !thread.isRead);
   };
 
   const handleToggleStar = async () => {
-    if (!activeAccountId) return;
-    await starThread(activeAccountId, thread.id, [], !thread.isStarred);
+    if (!accountId) return;
+    await starThread(accountId, thread.id, [], !thread.isStarred);
   };
 
   const handleArchive = async () => {
-    if (!activeAccountId) return;
-    await archiveThread(activeAccountId, thread.id, []);
+    if (!accountId) return;
+    await archiveThread(accountId, thread.id, []);
   };
 
   const handleDelete = async () => {
-    if (!activeAccountId) return;
+    if (!accountId) return;
     const isTrashView = activeLabel === "trash";
     const isDraftsView = activeLabel === "drafts";
     if (isTrashView) {
-      await permanentDeleteThread(activeAccountId, thread.id, []);
-      await deleteThreadFromDb(activeAccountId, thread.id);
+      await permanentDeleteThread(accountId, thread.id, []);
+      await deleteThreadFromDb(accountId, thread.id);
     } else if (isDraftsView) {
       removeThread(thread.id);
       try {
-        const client = await getGmailClient(activeAccountId);
-        await deleteDraftsForThread(client, activeAccountId, thread.id);
+        const client = await getGmailClient(accountId);
+        await deleteDraftsForThread(client, accountId, thread.id);
       } catch (err) {
         console.error("Failed to delete drafts:", err);
       }
     } else {
-      await trashThread(activeAccountId, thread.id, []);
+      await trashThread(accountId, thread.id, []);
     }
   };
 
   const handleSnooze = async (until: number) => {
-    if (!activeAccountId) return;
+    if (!accountId) return;
     setShowSnooze(false);
     try {
-      await snoozeThread(activeAccountId, thread.id, until);
+      await snoozeThread(accountId, thread.id, until);
       removeThread(thread.id);
     } catch (err) {
       console.error("Failed to snooze:", err);
@@ -102,8 +103,8 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   };
 
   const handleSpam = async () => {
-    if (!activeAccountId) return;
-    await spamThread(activeAccountId, thread.id, [], !isSpamView);
+    if (!accountId) return;
+    await spamThread(accountId, thread.id, [], !isSpamView);
   };
 
   // Find the first message with an unsubscribe header
@@ -112,12 +113,12 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   const [unsubscribeStatus, setUnsubscribeStatus] = useState<"idle" | "loading" | "done">("idle");
 
   const handleUnsubscribe = async () => {
-    if (!unsubscribeMessage?.list_unsubscribe || !activeAccountId) return;
+    if (!unsubscribeMessage?.list_unsubscribe || !accountId) return;
     setUnsubscribeStatus("loading");
     try {
       const { executeUnsubscribe } = await import("@/services/unsubscribe/unsubscribeManager");
       const result = await executeUnsubscribe(
-        activeAccountId,
+        accountId,
         thread.id,
         unsubscribeMessage.from_address ?? "unknown",
         unsubscribeMessage.from_name,
@@ -127,7 +128,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
       if (result.success) {
         setUnsubscribeStatus("done");
         // Auto-archive after successful unsubscribe
-        await archiveThread(activeAccountId, thread.id, []);
+        await archiveThread(accountId, thread.id, []);
       } else {
         setUnsubscribeStatus("idle");
       }
@@ -138,14 +139,14 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   };
 
   const handleTogglePin = async () => {
-    if (!activeAccountId) return;
+    if (!accountId) return;
     const newPinned = !thread.isPinned;
     updateThread(thread.id, { isPinned: newPinned });
     try {
       if (newPinned) {
-        await pinThreadDb(activeAccountId, thread.id);
+        await pinThreadDb(accountId, thread.id);
       } else {
-        await unpinThreadDb(activeAccountId, thread.id);
+        await unpinThreadDb(accountId, thread.id);
       }
     } catch (err) {
       console.error("Failed to toggle pin:", err);
@@ -154,24 +155,24 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   };
 
   const handleToggleMute = async () => {
-    if (!activeAccountId) return;
+    if (!accountId) return;
     const newMuted = !thread.isMuted;
     if (newMuted) {
       // Mute: mark as muted and archive
       updateThread(thread.id, { isMuted: true });
       try {
-        await muteThreadDb(activeAccountId, thread.id);
-        await archiveThread(activeAccountId, thread.id, []);
+        await muteThreadDb(accountId, thread.id);
+        await archiveThread(accountId, thread.id, []);
       } catch (err) {
         console.error("Failed to mute:", err);
-        await unmuteThreadDb(activeAccountId, thread.id);
+        await unmuteThreadDb(accountId, thread.id);
         updateThread(thread.id, { isMuted: false });
       }
     } else {
       // Unmute
       updateThread(thread.id, { isMuted: false });
       try {
-        await unmuteThreadDb(activeAccountId, thread.id);
+        await unmuteThreadDb(accountId, thread.id);
       } catch (err) {
         console.error("Failed to unmute:", err);
         updateThread(thread.id, { isMuted: true });
@@ -180,11 +181,11 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   };
 
   const handleFollowUp = async (remindAt: number) => {
-    if (!activeAccountId || !messages || messages.length === 0) return;
+    if (!accountId || !messages || messages.length === 0) return;
     setShowFollowUp(false);
     const lastMsg = messages[messages.length - 1]!;
     try {
-      await insertFollowUpReminder(activeAccountId, thread.id, lastMsg.id, remindAt);
+      await insertFollowUpReminder(accountId, thread.id, lastMsg.id, remindAt);
       setHasFollowUp(true);
     } catch (err) {
       console.error("Failed to set follow-up reminder:", err);
@@ -192,9 +193,9 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   };
 
   const handleCancelFollowUp = async () => {
-    if (!activeAccountId) return;
+    if (!accountId) return;
     try {
-      await cancelFollowUpForThread(activeAccountId, thread.id);
+      await cancelFollowUpForThread(accountId, thread.id);
       setHasFollowUp(false);
     } catch (err) {
       console.error("Failed to cancel follow-up:", err);
@@ -267,7 +268,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           iconOnly
           icon={<FolderInput size={15} />}
           onClick={() => {
-            if (!activeAccountId) return;
+            if (!accountId) return;
             window.dispatchEvent(new CustomEvent("velo-move-to-folder", { detail: { threadIds: [thread.id] } }));
           }}
           title="Move to folder (v)"

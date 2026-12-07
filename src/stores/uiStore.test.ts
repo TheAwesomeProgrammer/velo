@@ -198,6 +198,25 @@ describe("uiStore", () => {
     expect(useUIStore.getState().inboxViewMode).toBe("unified");
   });
 
+  it("allAccountsInbox (cross-account All inboxes) defaults to on", () => {
+    expect(useUIStore.getState().allAccountsInbox).toBe(true);
+  });
+
+  it("setAllAccountsInbox persists to DB and does not touch inboxViewMode", () => {
+    useUIStore.getState().setInboxViewMode("split");
+    vi.clearAllMocks();
+
+    useUIStore.getState().setAllAccountsInbox(false);
+    expect(setSetting).toHaveBeenCalledWith("all_accounts_inbox", "false");
+    expect(useUIStore.getState().allAccountsInbox).toBe(false);
+    expect(useUIStore.getState().inboxViewMode).toBe("split");
+
+    useUIStore.getState().setAllAccountsInbox(true);
+    expect(setSetting).toHaveBeenCalledWith("all_accounts_inbox", "true");
+    expect(useUIStore.getState().allAccountsInbox).toBe(true);
+    expect(setSetting).not.toHaveBeenCalledWith("inbox_view_mode", expect.anything());
+  });
+
   it("reduceMotion should default to false", () => {
     expect(useUIStore.getState().reduceMotion).toBe(false);
   });

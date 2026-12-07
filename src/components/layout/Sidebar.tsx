@@ -11,6 +11,9 @@ import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { useActiveLabel, useActiveCategory } from "@/hooks/useRouteNavigation";
 import { navigateToLabel } from "@/router/navigate";
+import { getUnreadInboxCount } from "@/services/db/threads";
+import { useThreadStore } from "@/stores/threadStore";
+import { ALL_INBOXES_LABEL, ALL_INBOXES_TITLE } from "@/constants/unifiedInbox";
 import {
   Inbox,
   Star,
@@ -40,6 +43,7 @@ import {
   Paperclip,
   FolderSearch,
   Loader2,
+  Mails,
   type LucideIcon,
 } from "lucide-react";
 import { useTaskStore } from "@/stores/taskStore";
@@ -215,6 +219,10 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
   const activeCategory = useActiveCategory();
   const openComposer = useComposerStore((s) => s.openComposer);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const accountCount = useAccountStore((s) => s.accounts.length);
+  const allAccountsInbox = useUIStore((s) => s.allAccountsInbox);
+  // Cross-account "All inboxes" entry: only meaningful with 2+ accounts
+  const showAllInboxes = allAccountsInbox && accountCount > 1;
   const labels = useLabelStore((s) => s.labels);
   const loadLabels = useLabelStore((s) => s.loadLabels);
   const deleteLabel = useLabelStore((s) => s.deleteLabel);
@@ -251,6 +259,27 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
   }, [sidebarNavConfig]);
 
   const [labelsExpanded, setLabelsExpanded] = useState(false);
+
+  // Unread inbox threads summed over all accounts, for the "All inboxes" entry.
+  // Refreshed on sync and whenever the loaded thread list changes (read/archive).
+  const [allInboxesUnread, setAllInboxesUnread] = useState(0);
+  const loadedThreads = useThreadStore((s) => s.threads);
+  useEffect(() => {
+    if (!showAllInboxes) return;
+    let cancelled = false;
+    const refresh = () => {
+      getUnreadInboxCount()
+        .then((n) => { if (!cancelled) setAllInboxesUnread(n); })
+        .catch(() => {});
+    };
+    const timer = setTimeout(refresh, 300);
+    window.addEventListener("velo-sync-done", refresh);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener("velo-sync-done", refresh);
+    };
+  }, [showAllInboxes, loadedThreads]);
 
   // Inline label editing state
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
@@ -360,6 +389,34 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
       </div>
 
       <nav className="flex-1 overflow-y-auto py-2">
+        {showAllInboxes && (
+          <button
+            onClick={() => {
+              if (inboxViewMode === "split") {
+                navigateToLabel(ALL_INBOXES_LABEL, { category: "Primary" });
+              } else {
+                navigateToLabel(ALL_INBOXES_LABEL);
+              }
+            }}
+            title={collapsed ? `${ALL_INBOXES_TITLE} (all accounts)` : "Inbox threads from every account"}
+            data-testid="sidebar-all-inboxes"
+            className={`flex items-center w-full py-2 text-sm transition-colors press-scale ${
+              collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
+            } ${
+              activeLabel === ALL_INBOXES_LABEL
+                ? "bg-accent/10 text-accent font-medium"
+                : "hover:bg-sidebar-hover text-sidebar-text"
+            }`}
+          >
+            <Mails size={18} className="shrink-0" />
+            {!collapsed && <span className="flex-1 truncate">{ALL_INBOXES_TITLE}</span>}
+            {!collapsed && allInboxesUnread > 0 && (
+              <span className="text-[0.625rem] bg-accent/15 text-accent px-1.5 rounded-full leading-normal">
+                {allInboxesUnread}
+              </span>
+            )}
+          </button>
+        )}
         {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const isInbox = item.id === "inbox";

@@ -3,6 +3,7 @@ import { CSSTransition } from "react-transition-group";
 import { useLabelStore } from "@/stores/labelStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useThreadStore } from "@/stores/threadStore";
+import { getThreadAccountId } from "@/utils/threadAccount";
 import {
   archiveThread,
   trashThread,
@@ -57,14 +58,24 @@ export function MoveToFolderDialog({
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const accounts = useAccountStore((s) => s.accounts);
 
-  const account = useMemo(
-    () => accounts.find((a) => a.id === activeAccountId),
-    [accounts, activeAccountId],
+  // Threads are moved within their own account. In the cross-account
+  // "All inboxes" view the selection may belong to another account than the
+  // active one (whose folders/labels are loaded), or span several accounts.
+  const threadAccountIds = useMemo(
+    () => [...new Set(threadIds.map((id) => getThreadAccountId(id, activeAccountId) ?? ""))],
+    [threadIds, activeAccountId],
   );
-  const isImap = account?.provider === "imap";
+  const labelsApply =
+    threadAccountIds.length <= 1 && (threadAccountIds[0] ?? activeAccountId) === activeAccountId;
+
+  const isImapAccount = useCallback(
+    (accountId: string) => accounts.find((a) => a.id === accountId)?.provider === "imap",
+    [accounts],
+  );
 
   // Build the full destination list: system destinations + user labels
   const destinations = useMemo(() => {
+    if (!labelsApply) return [...SYSTEM_DESTINATIONS];
     const userLabels: Destination[] = labels.map((l) => ({
       id: l.id,
       label: l.name,
@@ -72,7 +83,7 @@ export function MoveToFolderDialog({
       type: "label" as const,
     }));
     return [...SYSTEM_DESTINATIONS, ...userLabels];
-  }, [labels]);
+  }, [labels, labelsApply]);
 
   // Filter destinations by search query
   const filtered = useMemo(() => {
@@ -87,32 +98,34 @@ export function MoveToFolderDialog({
       onClose();
 
       for (const threadId of threadIds) {
+        const accountId = getThreadAccountId(threadId, activeAccountId) ?? activeAccountId;
+        const isImap = isImapAccount(accountId);
         if (dest.id === "__archive__") {
-          await archiveThread(activeAccountId, threadId, []);
+          await archiveThread(accountId, threadId, []);
         } else if (dest.id === "TRASH") {
-          await trashThread(activeAccountId, threadId, []);
+          await trashThread(accountId, threadId, []);
         } else if (dest.id === "SPAM") {
-          await spamThread(activeAccountId, threadId, [], true);
+          await spamThread(accountId, threadId, [], true);
         } else if (dest.id === "INBOX") {
           if (isImap) {
-            await moveThread(activeAccountId, threadId, [], "INBOX");
+            await moveThread(accountId, threadId, [], "INBOX");
           } else {
             // Gmail: add INBOX label (un-archive)
-            await addThreadLabel(activeAccountId, threadId, "INBOX");
+            await addThreadLabel(accountId, threadId, "INBOX");
           }
         } else if (dest.type === "label") {
           if (isImap) {
             // IMAP: move to folder. The label's id is the folder path for IMAP accounts.
-            await moveThread(activeAccountId, threadId, [], dest.id);
+            await moveThread(accountId, threadId, [], dest.id);
           } else {
             // Gmail: add destination label + remove from current location (archive)
-            await addThreadLabel(activeAccountId, threadId, dest.id);
+            await addThreadLabel(accountId, threadId, dest.id);
             // Remove INBOX to complete the "move" semantics
             const thread = useThreadStore
               .getState()
               .threads.find((t) => t.id === threadId);
             if (thread?.labelIds.includes("INBOX")) {
-              await removeThreadLabel(activeAccountId, threadId, "INBOX");
+              await removeThreadLabel(accountId, threadId, "INBOX");
             }
           }
         }
@@ -121,7 +134,7 @@ export function MoveToFolderDialog({
       // Refresh thread list
       window.dispatchEvent(new Event("velo-sync-done"));
     },
-    [activeAccountId, threadIds, isImap, onClose],
+    [activeAccountId, threadIds, isImapAccount, onClose],
   );
 
   const handleKeyDown = useCallback(

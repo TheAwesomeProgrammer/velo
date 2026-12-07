@@ -9,7 +9,10 @@ import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel, useSelectedThreadId, useActiveCategory } from "@/hooks/useRouteNavigation";
 import { navigateToThread, navigateToLabel } from "@/router/navigate";
-import { getThreadsForAccount, getThreadsForCategory, getThreadLabelIds, deleteThread as deleteThreadFromDb } from "@/services/db/threads";
+import { getThreadsForAccount, getThreadsForCategory, getUnifiedInboxThreads, getThreadLabelIds, deleteThread as deleteThreadFromDb } from "@/services/db/threads";
+import { archiveThread, trashThread, permanentDeleteThread, spamThread } from "@/services/emailActions";
+import { ALL_INBOXES_LABEL, ALL_INBOXES_TITLE } from "@/constants/unifiedInbox";
+import { getAccountColor, groupThreadIdsByAccount } from "@/utils/threadAccount";
 import { getCategoriesForThreads, getCategoryUnreadCounts } from "@/services/db/threadCategories";
 import { getActiveFollowUpThreadIds } from "@/services/db/followUpReminders";
 import { getBundleRules, getHeldThreadIds, getBundleSummaries, type DbBundleRule } from "@/services/db/bundleRules";
@@ -55,7 +58,14 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const clearMultiSelect = useThreadStore((s) => s.clearMultiSelect);
   const selectAll = useThreadStore((s) => s.selectAll);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const accounts = useAccountStore((s) => s.accounts);
   const activeLabel = useActiveLabel();
+  const allAccountsInbox = useUIStore((s) => s.allAccountsInbox);
+  // Cross-account "All inboxes" view (/mail/all-inboxes). Not the same thing as
+  // inboxViewMode "unified", which only merges one account's category tabs.
+  const isAllInboxes = activeLabel === ALL_INBOXES_LABEL;
+  const isInboxView = activeLabel === "inbox" || isAllInboxes;
+  const accountIdsKey = useMemo(() => accounts.map((a) => a.id).join(","), [accounts]);
   const readFilter = useUIStore((s) => s.readFilter);
   const setReadFilter = useUIStore((s) => s.setReadFilter);
   const readingPanePosition = useUIStore((s) => s.readingPanePosition);
@@ -73,8 +83,27 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   // In split mode, use the router's category; in unified mode, always use "All"
   const activeCategory = inboxViewMode === "split" ? routerCategory : "All";
   const setActiveCategory = inboxViewMode === "split"
-    ? (cat: string) => navigateToLabel("inbox", { category: cat })
+    ? (cat: string) => navigateToLabel(isAllInboxes ? ALL_INBOXES_LABEL : "inbox", { category: cat })
     : () => {};
+
+  // Turning the setting off while viewing "All inboxes" falls back to the
+  // active account's inbox.
+  useEffect(() => {
+    if (isAllInboxes && !allAccountsInbox) navigateToLabel("inbox");
+  }, [isAllInboxes, allAccountsInbox]);
+
+  // Account badge per account, shown on rows in "All inboxes"
+  const accountBadges = useMemo(() => {
+    const map = new Map<string, { label: string; title: string; color: string }>();
+    for (const a of accounts) {
+      map.set(a.id, {
+        label: a.email,
+        title: a.displayName ? `${a.displayName} <${a.email}>` : a.email,
+        color: getAccountColor(a.id, accounts),
+      });
+    }
+    return map;
+  }, [accounts]);
 
   const [hasMore, setHasMore] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -99,9 +128,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   }, [openMenu]);
 
   const handleDraftClick = useCallback(async (thread: Thread) => {
-    if (!activeAccountId) return;
+    const draftAccountId = thread.accountId || activeAccountId;
+    if (!draftAccountId) return;
     try {
-      const messages = await getMessagesForThread(activeAccountId, thread.id);
+      const messages = await getMessagesForThread(draftAccountId, thread.id);
       // Get the last message (the draft)
       const draftMsg = messages[messages.length - 1];
       if (!draftMsg) return;
@@ -109,7 +139,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       // Look up the Gmail draft ID so auto-save can update the existing draft
       let draftId: string | null = null;
       try {
-        const client = await getGmailClient(activeAccountId);
+        const client = await getGmailClient(draftAccountId);
         const drafts = await client.listDrafts();
         const match = drafts.find((d) => d.message.id === draftMsg.id);
         if (match) draftId = match.id;
@@ -136,6 +166,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         bodyHtml: draftMsg.body_html ?? draftMsg.body_text ?? "",
         threadId: thread.id,
         draftId,
+        accountId: draftAccountId,
       });
     } catch (err) {
       console.error("Failed to open draft:", err);
@@ -150,53 +181,46 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     }
   }, [activeLabel, handleDraftClick]);
 
-  const handleBulkDelete = async () => {
+  // Bulk actions: the selection can span accounts in "All inboxes", so group
+  // by each thread's own account and go through the provider-agnostic,
+  // offline-aware action service (works for Gmail and IMAP alike).
+  const runBulk = async (
+    label: string,
+    action: (accountId: string, threadId: string) => Promise<unknown>,
+  ) => {
     if (!activeAccountId || multiSelectCount === 0) return;
-    const isTrashView = activeLabel === "trash";
-    const ids = [...selectedThreadIds];
-    removeThreads(ids);
-    try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map(async (id) => {
-        if (isTrashView) {
-          await client.deleteThread(id);
-          await deleteThreadFromDb(activeAccountId, id);
-        } else {
-          await client.modifyThread(id, ["TRASH"], ["INBOX"]);
+    const groups = groupThreadIdsByAccount(selectedThreadIds);
+    removeThreads([...selectedThreadIds]);
+    await Promise.all([...groups].map(async ([accountId, ids]) => {
+      for (const id of ids) {
+        try {
+          await action(accountId, id);
+        } catch (err) {
+          console.error(`Bulk ${label} failed for ${id}:`, err);
         }
-      }));
-    } catch (err) {
-      console.error("Bulk delete failed:", err);
-    }
+      }
+    }));
+  };
+
+  const handleBulkDelete = async () => {
+    const isTrashView = activeLabel === "trash";
+    await runBulk("delete", async (accountId, id) => {
+      if (isTrashView) {
+        await permanentDeleteThread(accountId, id, []);
+        await deleteThreadFromDb(accountId, id);
+      } else {
+        await trashThread(accountId, id, []);
+      }
+    });
   };
 
   const handleBulkArchive = async () => {
-    if (!activeAccountId || multiSelectCount === 0) return;
-    const ids = [...selectedThreadIds];
-    removeThreads(ids);
-    try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map((id) => client.modifyThread(id, undefined, ["INBOX"])));
-    } catch (err) {
-      console.error("Bulk archive failed:", err);
-    }
+    await runBulk("archive", (accountId, id) => archiveThread(accountId, id, []));
   };
 
   const handleBulkSpam = async () => {
-    if (!activeAccountId || multiSelectCount === 0) return;
-    const ids = [...selectedThreadIds];
     const isSpamView = activeLabel === "spam";
-    removeThreads(ids);
-    try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map((id) =>
-        isSpamView
-          ? client.modifyThread(id, ["INBOX"], ["SPAM"])
-          : client.modifyThread(id, ["SPAM"], ["INBOX"]),
-      ));
-    } catch (err) {
-      console.error("Bulk spam failed:", err);
-    }
+    await runBulk("spam", (accountId, id) => spamThread(accountId, id, [], !isSpamView));
   };
 
   const searchThreadIds = useThreadStore((s) => s.searchThreadIds);
@@ -223,14 +247,14 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
   // Memoize visible threads (excludes bundled/held threads in "All" inbox view)
   const visibleThreads = useMemo(() => {
-    if (activeLabel !== "inbox" || activeCategory !== "All") return filteredThreads;
+    if (!isInboxView || activeCategory !== "All") return filteredThreads;
     return filteredThreads.filter((t) => {
       const cat = categoryMap.get(t.id);
       if (cat && bundledCategorySet.has(cat)) return false;
       if (heldThreadIds.has(t.id)) return false;
       return true;
     });
-  }, [filteredThreads, activeLabel, activeCategory, categoryMap, bundledCategorySet, heldThreadIds]);
+  }, [filteredThreads, isInboxView, activeCategory, categoryMap, bundledCategorySet, heldThreadIds]);
 
   const mapDbThreads = useCallback(async (dbThreads: Awaited<ReturnType<typeof getThreadsForAccount>>): Promise<Thread[]> => {
     return Promise.all(
@@ -282,8 +306,16 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         setHasMore(false); // Smart folders load all at once
       } else {
         let dbThreads;
-        // Server-side category filtering for inbox
-        if (activeLabel === "inbox" && activeCategory !== "All") {
+        if (isAllInboxes) {
+          // Inbox threads of every account, newest first
+          dbThreads = await getUnifiedInboxThreads(
+            accountIdsKey ? accountIdsKey.split(",") : [],
+            activeCategory === "All" ? null : activeCategory,
+            PAGE_SIZE,
+            0,
+          );
+        } else if (activeLabel === "inbox" && activeCategory !== "All") {
+          // Server-side category filtering for inbox
           dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, 0);
         } else {
           const gmailLabelId = LABEL_MAP[activeLabel] ?? activeLabel;
@@ -304,7 +336,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     } finally {
       setLoading(false);
     }
-  }, [activeAccountId, activeLabel, activeCategory, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads, clearSearch]);
+  }, [activeAccountId, activeLabel, activeCategory, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads, clearSearch, isAllInboxes, accountIdsKey]);
 
   const loadMore = useCallback(async () => {
     if (!activeAccountId || loadingMore || !hasMore) return;
@@ -313,7 +345,14 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     try {
       const offset = threads.length;
       let dbThreads;
-      if (activeLabel === "inbox" && activeCategory !== "All") {
+      if (isAllInboxes) {
+        dbThreads = await getUnifiedInboxThreads(
+          accountIdsKey ? accountIdsKey.split(",") : [],
+          activeCategory === "All" ? null : activeCategory,
+          PAGE_SIZE,
+          offset,
+        );
+      } else if (activeLabel === "inbox" && activeCategory !== "All") {
         dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, offset);
       } else {
         const gmailLabelId = LABEL_MAP[activeLabel] ?? activeLabel;
@@ -335,7 +374,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     } finally {
       setLoadingMore(false);
     }
-  }, [activeAccountId, activeLabel, activeCategory, threads, loadingMore, hasMore, setThreads, mapDbThreads]);
+  }, [activeAccountId, activeLabel, activeCategory, threads, loadingMore, hasMore, setThreads, mapDbThreads, isAllInboxes, accountIdsKey]);
 
   useEffect(() => {
     loadThreads();
@@ -361,6 +400,47 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     const threadIds = threadIdKey ? threadIdKey.split(",") : [];
     const isInbox = activeLabel === "inbox";
     const isAllCategory = activeCategory === "All";
+
+    // "All inboxes": per-account metadata, merged. Bundles are per-account
+    // delivery rules and are not applied in the cross-account list.
+    const loadAllInboxesMetadata = async () => {
+      const byAccount = new Map<string, string[]>();
+      for (const t of useThreadStore.getState().threads) {
+        const list = byAccount.get(t.accountId);
+        if (list) list.push(t.id);
+        else byAccount.set(t.accountId, [t.id]);
+      }
+      const accountIds = accountIdsKey ? accountIdsKey.split(",") : [];
+      setBundleRules([]);
+      setHeldThreadIds(new Set());
+      setBundleSummaries(new Map());
+      try {
+        const [categoryMaps, unreadMaps, followUpSets] = await Promise.all([
+          isAllCategory
+            ? Promise.all([...byAccount].map(([acc, ids]) => getCategoriesForThreads(acc, ids)))
+            : Promise.resolve([] as Map<string, string>[]),
+          Promise.all(accountIds.map((acc) => getCategoryUnreadCounts(acc).catch(() => new Map<string, number>()))),
+          Promise.all([...byAccount].map(([acc, ids]) => getActiveFollowUpThreadIds(acc, ids).catch(() => new Set<string>()))),
+        ]);
+        if (cancelled) return;
+        const mergedCategories = new Map<string, string>();
+        for (const m of categoryMaps) for (const [k, v] of m) mergedCategories.set(k, v);
+        setCategoryMap(mergedCategories);
+        const mergedUnread = new Map<string, number>();
+        for (const m of unreadMaps) for (const [k, v] of m) mergedUnread.set(k, (mergedUnread.get(k) ?? 0) + v);
+        setCategoryUnreadCounts(mergedUnread);
+        const mergedFollowUps = new Set<string>();
+        for (const s of followUpSets) for (const id of s) mergedFollowUps.add(id);
+        setFollowUpThreadIds(mergedFollowUps);
+      } catch (err) {
+        console.error("Failed to load All inboxes metadata:", err);
+      }
+    };
+
+    if (isAllInboxes) {
+      loadAllInboxesMetadata();
+      return () => { cancelled = true; };
+    }
 
     const loadMetadata = async () => {
       try {
@@ -441,7 +521,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
     loadMetadata();
     return () => { cancelled = true; };
-  }, [threadIdKey, activeLabel, activeCategory, activeAccountId]);
+  }, [threadIdKey, activeLabel, activeCategory, activeAccountId, isAllInboxes, accountIdsKey]);
 
   // Auto-scroll selected thread into view (triggered by keyboard navigation)
   useEffect(() => {
@@ -506,6 +586,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             {isSmartFolder && <FolderSearch size={14} className="text-accent shrink-0" />}
             {isSmartFolder
               ? activeSmartFolder?.name ?? "Smart Folder"
+              : isAllInboxes
+                ? inboxViewMode === "split" && activeCategory !== "All"
+                  ? `${ALL_INBOXES_TITLE} — ${activeCategory}`
+                  : ALL_INBOXES_TITLE
               : activeLabel === "inbox" && inboxViewMode === "split" && activeCategory !== "All"
                 ? `Inbox — ${activeCategory}`
                 : LABEL_MAP[activeLabel] !== undefined
@@ -528,7 +612,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       </div>
 
       {/* Category tabs (inbox + split mode only) */}
-      {activeLabel === "inbox" && inboxViewMode === "split" && (
+      {isInboxView && inboxViewMode === "split" && (
         <CategoryTabs
           activeCategory={activeCategory}
           onCategoryChange={setActiveCategory}
@@ -600,7 +684,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         ) : (
           <>
             {/* Bundle rows for "All" inbox view */}
-            {activeLabel === "inbox" && activeCategory === "All" && bundleRules.map((rule) => {
+            {isInboxView && activeCategory === "All" && bundleRules.map((rule) => {
               const summary = bundleSummaries.get(rule.category);
               if (!summary || summary.count === 0) return null;
               const isExpanded = expandedBundles.has(rule.category);
@@ -677,8 +761,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
                     onClick={handleThreadClick}
                     onContextMenu={handleThreadContextMenu}
                     category={categoryMap.get(thread.id)}
-                    showCategoryBadge={activeLabel === "inbox" && activeCategory === "All"}
+                    showCategoryBadge={isInboxView && activeCategory === "All"}
                     hasFollowUp={followUpThreadIds.has(thread.id)}
+                    accountBadge={isAllInboxes ? accountBadges.get(thread.accountId) : undefined}
                   />
                 </div>
               );
@@ -725,6 +810,7 @@ function EmptyStateForContext({
 
   switch (activeLabel) {
     case "inbox":
+    case ALL_INBOXES_LABEL:
       if (activeCategory !== "All") {
         const categoryMessages: Record<string, { title: string; subtitle: string }> = {
           Primary: { title: "Primary is clear", subtitle: "No important conversations" },

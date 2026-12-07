@@ -23,9 +23,11 @@ interface ThreadCardProps {
   category?: string;
   showCategoryBadge?: boolean;
   hasFollowUp?: boolean;
+  /** Owning account, shown in the cross-account "All inboxes" view. */
+  accountBadge?: { label: string; title: string; color: string };
 }
 
-export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick, onContextMenu, category, showCategoryBadge, hasFollowUp }: ThreadCardProps) {
+export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick, onContextMenu, category, showCategoryBadge, hasFollowUp, accountBadge }: ThreadCardProps) {
   const isMultiSelected = useThreadStore((s) => s.selectedThreadIds.has(thread.id));
   const hasMultiSelect = useThreadStore((s) => s.selectedThreadIds.size > 0);
   const toggleThreadSelection = useThreadStore((s) => s.toggleThreadSelection);
@@ -116,8 +118,21 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
             >
               {thread.fromName ?? thread.fromAddress ?? "Unknown"}
             </span>
-            <span className="text-xs text-text-tertiary whitespace-nowrap shrink-0">
-              {formatRelativeDate(thread.lastMessageAt)}
+            <span className="flex items-center gap-1.5 min-w-0 shrink-0">
+              {accountBadge && (
+                <span
+                  className="flex items-center gap-1 min-w-0 max-w-[9rem] text-[0.625rem] leading-normal px-1.5 rounded-full border"
+                  style={{ borderColor: accountBadge.color, color: accountBadge.color }}
+                  title={accountBadge.title}
+                  data-testid="thread-account-badge"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: accountBadge.color }} />
+                  <span className="truncate">{accountBadge.label}</span>
+                </span>
+              )}
+              <span className="text-xs text-text-tertiary whitespace-nowrap shrink-0">
+                {formatRelativeDate(thread.lastMessageAt)}
+              </span>
             </span>
           </div>
 

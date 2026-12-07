@@ -74,8 +74,9 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
       bodyHtml: `<p>${replyText}</p>`,
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
+      accountId,
     });
-  }, [messages, openComposer]);
+  }, [messages, openComposer, accountId]);
 
   if (!available || messages.length === 0 || noReply) return null;
 

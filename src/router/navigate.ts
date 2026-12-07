@@ -1,8 +1,10 @@
 import { router } from "./index";
+import { ALL_INBOXES_LABEL } from "@/constants/unifiedInbox";
 
 /** Known system labels that map to /mail/$label */
 const SYSTEM_LABELS = new Set([
   "inbox", "starred", "snoozed", "sent", "drafts", "trash", "spam", "all",
+  ALL_INBOXES_LABEL,
 ]);
 
 /**

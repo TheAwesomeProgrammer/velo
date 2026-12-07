@@ -271,6 +271,13 @@ export default function App() {
           ui.setInboxViewMode(savedViewMode);
         }
 
+        // Restore cross-account "All inboxes" toggle (default on). Set directly
+        // to avoid re-persisting the value we just read.
+        const savedAllAccountsInbox = await getSetting("all_accounts_inbox");
+        if (savedAllAccountsInbox === "true" || savedAllAccountsInbox === "false") {
+          useUIStore.setState({ allAccountsInbox: savedAllAccountsInbox === "true" });
+        }
+
         // Restore reduce motion preference
         const savedReduceMotion = await getSetting("reduce_motion");
         if (savedReduceMotion === "true") {

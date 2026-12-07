@@ -94,6 +94,8 @@ export function SettingsPage() {
   const setSendAndArchive = useUIStore((s) => s.setSendAndArchive);
   const inboxViewMode = useUIStore((s) => s.inboxViewMode);
   const setInboxViewMode = useUIStore((s) => s.setInboxViewMode);
+  const allAccountsInbox = useUIStore((s) => s.allAccountsInbox);
+  const setAllAccountsInbox = useUIStore((s) => s.setAllAccountsInbox);
   const reduceMotion = useUIStore((s) => s.reduceMotion);
   const setReduceMotion = useUIStore((s) => s.setReduceMotion);
   const accounts = useAccountStore((s) => s.accounts);
@@ -505,6 +507,12 @@ export function SettingsPage() {
                         <option value="split">Split (Categories)</option>
                       </select>
                     </SettingRow>
+                    <ToggleRow
+                      label="Unified inbox (all accounts)"
+                      description={`Show an "All inboxes" entry in the sidebar that lists inbox mail from every account in one list`}
+                      checked={allAccountsInbox}
+                      onToggle={() => setAllAccountsInbox(!allAccountsInbox)}
+                    />
                     <ToggleRow
                       label="Reduce motion"
                       description="Disable animated background effects (fixes flickering on some GPUs)"

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { useComposerStore } from "./composerStore";
+import { useThreadStore } from "./threadStore";
 
 describe("composerStore", () => {
   beforeEach(() => {
@@ -237,5 +238,39 @@ describe("composerStore", () => {
     useComposerStore.getState().setViewMode("fullpage");
     useComposerStore.getState().openComposer();
     expect(useComposerStore.getState().viewMode).toBe("modal");
+  });
+});
+
+describe("composerStore - compose account", () => {
+  beforeEach(() => {
+    useComposerStore.getState().closeComposer();
+    useThreadStore.getState().setThreads([
+      {
+        id: "thread-b", accountId: "acc-b", subject: "s", snippet: null, lastMessageAt: 0,
+        messageCount: 1, isRead: true, isStarred: false, isPinned: false, isMuted: false,
+        hasAttachments: false, labelIds: ["INBOX"], fromName: null, fromAddress: null,
+      },
+    ]);
+  });
+
+  it("new messages default to the active account (accountId null)", () => {
+    useComposerStore.getState().openComposer();
+    expect(useComposerStore.getState().accountId).toBeNull();
+  });
+
+  it("replies default to the account owning the thread", () => {
+    useComposerStore.getState().openComposer({ mode: "reply", threadId: "thread-b" });
+    expect(useComposerStore.getState().accountId).toBe("acc-b");
+  });
+
+  it("an explicit accountId wins", () => {
+    useComposerStore.getState().openComposer({ mode: "reply", threadId: "thread-b", accountId: "acc-c" });
+    expect(useComposerStore.getState().accountId).toBe("acc-c");
+  });
+
+  it("closing resets the compose account", () => {
+    useComposerStore.getState().openComposer({ mode: "reply", threadId: "thread-b" });
+    useComposerStore.getState().closeComposer();
+    expect(useComposerStore.getState().accountId).toBeNull();
   });
 });
