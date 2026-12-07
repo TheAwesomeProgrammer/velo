@@ -20,6 +20,12 @@ export interface ImapFolder {
   special_use: string | null;
   exists: number;
   unseen: number;
+  /**
+   * Set by getSyncableFolders (client side, never by the backend): the
+   * folder's name looks like a special folder ("spam", "trash", ...) but
+   * another folder carries that role, so treat it as a user folder.
+   */
+  name_role_taken?: boolean;
 }
 
 export interface ImapMessage {
@@ -197,15 +203,17 @@ export async function imapSetFlags(
 
 /**
  * Move messages from one folder to another.
- * Uses MOVE extension if available, falls back to COPY+DELETE.
+ * Uses UID MOVE if available, falls back to UID COPY + UID EXPUNGE.
+ * Resolves to the server's COPYUID mapping as [sourceUid, destinationUid]
+ * pairs (empty when the server does not report new UIDs).
  */
 export async function imapMoveMessages(
   config: ImapConfig,
   folder: string,
   uids: number[],
   destination: string
-): Promise<void> {
-  return invoke<void>('imap_move_messages', { config, folder, uids, destination });
+): Promise<[number, number][]> {
+  return invoke<[number, number][]>('imap_move_messages', { config, folder, uids, destination });
 }
 
 /**

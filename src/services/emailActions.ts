@@ -151,6 +151,21 @@ async function applyLocalDbUpdate(
         "UPDATE threads SET is_read = $1 WHERE account_id = $2 AND id = $3",
         [action.read ? 1 : 0, accountId, action.threadId],
       );
+      await db.execute(
+        "UPDATE messages SET is_read = $1 WHERE account_id = $2 AND thread_id = $3",
+        [action.read ? 1 : 0, accountId, action.threadId],
+      );
+      if (action.read) {
+        await db.execute(
+          "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = 'UNREAD'",
+          [accountId, action.threadId],
+        );
+      } else {
+        await db.execute(
+          "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, 'UNREAD')",
+          [accountId, action.threadId],
+        );
+      }
       break;
     case "star":
       await db.execute(
@@ -212,6 +227,27 @@ async function applyLocalDbUpdate(
         );
       }
       break;
+    case "moveToFolder": {
+      // Mirror the folder move in the thread's labels (IMAP folders are labels).
+      const dest = await db.select<{ id: string }[]>(
+        "SELECT id FROM labels WHERE account_id = $1 AND (id = $2 OR imap_folder_path = $2) LIMIT 1",
+        [accountId, action.folderPath],
+      );
+      const destLabel = dest[0]?.id ?? action.folderPath;
+      if (destLabel !== "INBOX") {
+        await db.execute(
+          "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = 'INBOX'",
+          [accountId, action.threadId],
+        );
+      }
+      if (dest.length > 0) {
+        await db.execute(
+          "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+          [accountId, action.threadId, destLabel],
+        );
+      }
+      break;
+    }
     case "addLabel":
       await db.execute(
         "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
@@ -300,10 +336,127 @@ async function executeViaProvider(
   }
 }
 
-export async function executeEmailAction(
+const MESSAGE_ACTIONS = new Set<EmailAction["type"]>([
+  "archive",
+  "trash",
+  "permanentDelete",
+  "markRead",
+  "star",
+  "spam",
+  "moveToFolder",
+]);
+
+/**
+ * Callers usually only know the thread, and pass `messageIds: []`. Gmail
+ * acts on the thread id, but IMAP acts on individual messages — with an
+ * empty list every IMAP action used to be a silent no-op on the server (only
+ * the local DB changed). Resolve the thread's messages (oldest → newest)
+ * before the local update, which may delete them (permanentDelete cascades).
+ */
+export async function withResolvedMessageIds(
   accountId: string,
   action: EmailAction,
+): Promise<EmailAction> {
+  if (!MESSAGE_ACTIONS.has(action.type) || !("messageIds" in action)) return action;
+  if (action.messageIds.length > 0) return action;
+  const db = await getDb();
+  const rows = await db.select<{ id: string }[]>(
+    "SELECT id FROM messages WHERE account_id = $1 AND thread_id = $2 ORDER BY date ASC, id ASC",
+    [accountId, action.threadId],
+  );
+  return { ...action, messageIds: rows.map((r) => r.id) };
+}
+
+interface LocalSnapshot {
+  labels: string[];
+  isRead: number | null;
+  isStarred: number | null;
+}
+
+async function snapshotThread(accountId: string, threadId: string): Promise<LocalSnapshot | null> {
+  try {
+    const db = await getDb();
+    const labels = await db.select<{ label_id: string }[]>(
+      "SELECT label_id FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+      [accountId, threadId],
+    );
+    const t = await db.select<{ is_read: number; is_starred: number }[]>(
+      "SELECT is_read, is_starred FROM threads WHERE account_id = $1 AND id = $2",
+      [accountId, threadId],
+    );
+    return {
+      labels: labels.map((l) => l.label_id),
+      isRead: t[0]?.is_read ?? null,
+      isStarred: t[0]?.is_starred ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Undo the local DB change of an action the server refused. */
+async function restoreThread(accountId: string, threadId: string, snap: LocalSnapshot): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+    [accountId, threadId],
+  );
+  for (const label of snap.labels) {
+    await db.execute(
+      "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+      [accountId, threadId, label],
+    );
+  }
+  if (snap.isRead !== null && snap.isStarred !== null) {
+    await db.execute(
+      "UPDATE threads SET is_read = $1, is_starred = $2 WHERE account_id = $3 AND id = $4",
+      [snap.isRead, snap.isStarred, accountId, threadId],
+    );
+    await db.execute(
+      "UPDATE messages SET is_read = $1 WHERE account_id = $2 AND thread_id = $3",
+      [snap.isRead, accountId, threadId],
+    );
+  }
+}
+
+/** Tell the user an action did not reach the server (App shows it in the status bar). */
+export function reportActionError(message: string): void {
+  try {
+    window.dispatchEvent(new CustomEvent("velo-action-error", { detail: { message } }));
+  } catch {
+    // non-DOM environment
+  }
+}
+
+const ACTION_LABELS: Partial<Record<EmailAction["type"], string>> = {
+  archive: "Archive",
+  trash: "Delete",
+  permanentDelete: "Permanent delete",
+  markRead: "Mark read/unread",
+  star: "Star",
+  spam: "Spam",
+  moveToFolder: "Move",
+  addLabel: "Add label",
+  removeLabel: "Remove label",
+};
+
+export async function executeEmailAction(
+  accountId: string,
+  requested: EmailAction,
 ): Promise<ActionResult> {
+  // 0. Resolve which messages the action applies to (and snapshot the local
+  //    state so a refused action can be rolled back locally).
+  let action = requested;
+  try {
+    action = await withResolvedMessageIds(accountId, requested);
+  } catch (err) {
+    console.warn("Resolving message ids failed:", err);
+  }
+  const snapshot =
+    "threadId" in action && action.threadId && action.type !== "permanentDelete"
+      ? await snapshotThread(accountId, action.threadId)
+      : null;
+
   // 1. Optimistic UI update
   applyOptimisticUpdate(action);
 
@@ -343,9 +496,20 @@ export async function executeEmailAction(
       return { success: true, queued: true };
     }
 
-    // Permanent error — revert optimistic update
+    // Permanent error — revert optimistic + local DB update and tell the user
     revertOptimisticUpdate(action);
+    if (snapshot && "threadId" in action && action.threadId) {
+      try {
+        await restoreThread(accountId, action.threadId, snapshot);
+        window.dispatchEvent(new Event("velo-sync-done")); // refresh lists
+      } catch (restoreErr) {
+        console.warn("Restoring local state failed:", restoreErr);
+      }
+    }
     console.error(`Email action ${action.type} failed permanently:`, err);
+    reportActionError(
+      `${ACTION_LABELS[action.type] ?? action.type} failed on the server: ${classified.message}`,
+    );
     return { success: false, error: classified.message };
   }
 }
@@ -359,7 +523,10 @@ export async function executeQueuedAction(
   operationType: string,
   params: Record<string, unknown>,
 ): Promise<void> {
-  const action = { type: operationType, ...params } as EmailAction;
+  const action = await withResolvedMessageIds(
+    accountId,
+    { type: operationType, ...params } as EmailAction,
+  );
   await executeViaProvider(accountId, action);
 }
 

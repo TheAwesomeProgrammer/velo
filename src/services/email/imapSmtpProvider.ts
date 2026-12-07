@@ -19,10 +19,21 @@ import {
   type SmtpConfig,
 } from "../imap/tauriCommands";
 import { getAccount, type DbAccount } from "../db/accounts";
-import { findSpecialFolder } from "../imap/messageHelper";
+import {
+  findSpecialFolder,
+  resolveImapFolderPath,
+  applyImapMoveToLocalDb,
+} from "../imap/messageHelper";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
 import { upsertMessage } from "../db/messages";
 import { upsertThread, setThreadLabels, getThreadLabelIds } from "../db/threads";
+
+/** A message on the server: its local id plus current folder and UID. */
+interface ImapTarget {
+  id: string;
+  folder: string;
+  uid: number;
+}
 
 /**
  * Decode base64url (Gmail/RFC 4648 URL-safe, no padding) to a UTF-8 string.
@@ -264,44 +275,115 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   // ---- Actions ----
+  //
+  // Callers pass the thread's message ids (emailActions resolves them from
+  // the DB when a caller only knows the thread). Ids encode the message's
+  // current server location ("imap-{account}-{folder}-{uid}"); after a move
+  // the local rows are re-keyed to the new folder/UID from the server's
+  // COPYUID response, so ids stay valid for follow-up actions.
+
+  private async specialFolders(): Promise<{
+    archive: string;
+    trash: string;
+    junk: string;
+    sent: string | null;
+    drafts: string | null;
+  }> {
+    const [archive, trash, junk, sent, drafts] = await Promise.all([
+      findSpecialFolder(this.accountId, "\\Archive"),
+      findSpecialFolder(this.accountId, "\\Trash"),
+      findSpecialFolder(this.accountId, "\\Junk"),
+      findSpecialFolder(this.accountId, "\\Sent"),
+      findSpecialFolder(this.accountId, "\\Drafts"),
+    ]);
+    return {
+      archive: archive ?? "Archive",
+      trash: trash ?? "Trash",
+      junk: junk ?? "Junk",
+      sent,
+      drafts,
+    };
+  }
+
+  /**
+   * Parse message ids into server targets. Throws (instead of silently doing
+   * nothing) when none of them identifies a message on this IMAP account.
+   */
+  private targets(action: string, messageIds: string[]): ImapTarget[] {
+    const prefix = `imap-${this.accountId}-`;
+    const out: ImapTarget[] = [];
+    for (const id of messageIds) {
+      const { folder, uid } = this.parseImapMessageId(id, prefix);
+      if (folder && uid !== null) out.push({ id, folder, uid });
+      else console.warn(`[imap] ${action}: skipping non-IMAP message id ${id}`);
+    }
+    if (out.length === 0) {
+      throw new Error(
+        `${action}: no server messages found for this conversation (${messageIds.length} local id(s))`,
+      );
+    }
+    return out;
+  }
+
+  private group(targets: ImapTarget[]): Map<string, number[]> {
+    const grouped = new Map<string, number[]>();
+    for (const t of targets) {
+      const list = grouped.get(t.folder);
+      if (list) list.push(t.uid);
+      else grouped.set(t.folder, [t.uid]);
+    }
+    return grouped;
+  }
+
+  /** Move targets (except those already in `destination`) and re-key local rows. */
+  private async moveTargets(targets: ImapTarget[], destination: string): Promise<void> {
+    const grouped = this.group(targets.filter((t) => t.folder !== destination));
+    if (grouped.size === 0) return; // already there — server state matches
+    const config = await this.getImapConfig();
+    for (const [folder, uids] of grouped) {
+      const mapping = await imapMoveMessages(config, folder, uids, destination);
+      await applyImapMoveToLocalDb(this.accountId, folder, destination, uids, mapping ?? []);
+    }
+  }
 
   async archive(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
   ): Promise<void> {
-    const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-    const archiveFolder =
-      (await findSpecialFolder(this.accountId, "\\Archive")) ?? "Archive";
-
-    for (const [folder, uids] of grouped) {
-      if (folder === archiveFolder) continue;
-      await imapMoveMessages(config, folder, uids, archiveFolder);
-    }
+    // Archive == leave the inbox (mirrors removing the INBOX label locally);
+    // copies in Sent or other folders stay where they are.
+    const targets = this.targets("archive", messageIds);
+    const { archive } = await this.specialFolders();
+    await this.moveTargets(targets.filter((t) => t.folder === "INBOX"), archive);
   }
 
   async trash(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
   ): Promise<void> {
-    const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-    const trashFolder =
-      (await findSpecialFolder(this.accountId, "\\Trash")) ?? "Trash";
-
-    for (const [folder, uids] of grouped) {
-      if (folder === trashFolder) continue;
-      await imapMoveMessages(config, folder, uids, trashFolder);
-    }
+    const targets = this.targets("trash", messageIds);
+    const f = await this.specialFolders();
+    await this.moveTargets(
+      targets.filter((t) => t.folder !== f.sent && t.folder !== f.drafts),
+      f.trash,
+    );
   }
 
   async permanentDelete(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
   ): Promise<void> {
+    // Only purge what is already in Trash/Junk — never the user's Sent copies
+    // or mail that still lives in another folder.
+    const targets = this.targets("permanentDelete", messageIds);
+    const f = await this.specialFolders();
+    const grouped = this.group(
+      targets.filter((t) => t.folder === f.trash || t.folder === f.junk),
+    );
+    if (grouped.size === 0) {
+      throw new Error("permanentDelete: none of this conversation's messages are in Trash or Junk");
+    }
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-
     for (const [folder, uids] of grouped) {
       await imapDeleteMessages(config, folder, uids);
     }
@@ -309,59 +391,60 @@ export class ImapSmtpProvider implements EmailProvider {
 
   async markRead(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
     read: boolean,
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-
-    for (const [folder, uids] of grouped) {
+    for (const [folder, uids] of this.group(this.targets("markRead", messageIds))) {
       await imapSetFlags(config, folder, uids, ["Seen"], read);
     }
   }
 
   async star(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
     starred: boolean,
   ): Promise<void> {
+    const targets = this.targets("star", messageIds);
+    // Starring flags the latest message (ids arrive oldest → newest);
+    // unstarring clears the flag on every message of the conversation.
+    const chosen = starred ? targets.slice(-1) : targets;
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-
-    for (const [folder, uids] of grouped) {
+    for (const [folder, uids] of this.group(chosen)) {
       await imapSetFlags(config, folder, uids, ["Flagged"], starred);
     }
   }
 
   async spam(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
     isSpam: boolean,
   ): Promise<void> {
-    const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-    const junkFolder =
-      (await findSpecialFolder(this.accountId, "\\Junk")) ?? "Junk";
-    const destination = isSpam ? junkFolder : "INBOX";
-
-    for (const [folder, uids] of grouped) {
-      if (folder === destination) continue;
-      await imapMoveMessages(config, folder, uids, destination);
+    const targets = this.targets("spam", messageIds);
+    const f = await this.specialFolders();
+    if (isSpam) {
+      await this.moveTargets(
+        targets.filter((t) => t.folder !== f.sent && t.folder !== f.drafts),
+        f.junk,
+      );
+    } else {
+      await this.moveTargets(targets.filter((t) => t.folder === f.junk), "INBOX");
     }
   }
 
   async moveToFolder(
     _threadId: string,
-    _messageIds: string[],
+    messageIds: string[],
     folderPath: string,
   ): Promise<void> {
-    const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
-
-    for (const [folder, uids] of grouped) {
-      if (folder === folderPath) continue;
-      await imapMoveMessages(config, folder, uids, folderPath);
-    }
+    const targets = this.targets("moveToFolder", messageIds);
+    const f = await this.specialFolders();
+    // The UI passes label ids ("folder-Sorted.Travel", "INBOX"); map to the server path.
+    const destination = await resolveImapFolderPath(this.accountId, folderPath);
+    await this.moveTargets(
+      targets.filter((t) => t.folder !== f.sent && t.folder !== f.drafts),
+      destination,
+    );
   }
 
   async addLabel(
@@ -599,35 +682,6 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   // ---- Helpers ----
-
-  /**
-   * Parse IMAP message IDs and group UIDs by folder.
-   * Message ID format: imap-{accountId}-{folder}-{uid}
-   * Since accountId can contain hyphens, we strip the known prefix
-   * "imap-{this.accountId}-" and then parse the remaining "{folder}-{uid}".
-   */
-  private groupByFolder(messageIds: string[]): Map<string, number[]> {
-    const grouped = new Map<string, number[]>();
-    const prefix = `imap-${this.accountId}-`;
-
-    for (const messageId of messageIds) {
-      const { folder, uid } = this.parseImapMessageId(messageId, prefix);
-
-      if (uid === null || !folder) {
-        console.warn(`Skipping invalid IMAP message ID: ${messageId}`);
-        continue;
-      }
-
-      const existing = grouped.get(folder);
-      if (existing) {
-        existing.push(uid);
-      } else {
-        grouped.set(folder, [uid]);
-      }
-    }
-
-    return grouped;
-  }
 
   /**
    * Parse an IMAP message ID into folder and uid.

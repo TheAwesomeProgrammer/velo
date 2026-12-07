@@ -38,6 +38,8 @@ vi.mock("../imap/tauriCommands", () => ({
 
 vi.mock("../imap/messageHelper", () => ({
   findSpecialFolder: vi.fn(),
+  resolveImapFolderPath: vi.fn(),
+  applyImapMoveToLocalDb: vi.fn(),
 }));
 
 vi.mock("../db/messages", () => ({
@@ -63,7 +65,11 @@ import {
   smtpSendEmail,
   smtpTestConnection,
 } from "../imap/tauriCommands";
-import { findSpecialFolder } from "../imap/messageHelper";
+import {
+  findSpecialFolder,
+  resolveImapFolderPath,
+  applyImapMoveToLocalDb,
+} from "../imap/messageHelper";
 import { upsertMessage } from "../db/messages";
 import { upsertThread, setThreadLabels, getThreadLabelIds } from "../db/threads";
 
@@ -213,10 +219,23 @@ describe("ImapSmtpProvider", () => {
 
   // ---------- Actions ----------
 
+  const SPECIAL: Record<string, string | null> = {
+    "\\Archive": "Archive",
+    "\\Trash": "Trash",
+    "\\Junk": "Junk",
+    "\\Sent": "Sent",
+    "\\Drafts": "Drafts",
+  };
+  function mockSpecialFolders(overrides: Record<string, string | null> = {}) {
+    const map = { ...SPECIAL, ...overrides };
+    vi.mocked(findSpecialFolder).mockImplementation(async (_acc, use) => map[use] ?? null);
+  }
+
   describe("archive", () => {
-    it("moves messages to Archive folder", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue("Archive");
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    beforeEach(() => mockSpecialFolders());
+
+    it("moves the INBOX messages to the account's \\Archive folder", async () => {
+      vi.mocked(imapMoveMessages).mockResolvedValue([[100, 7], [200, 8]]);
 
       await provider.archive("thread-1", [
         "imap-acc-1-INBOX-100",
@@ -224,91 +243,99 @@ describe("ImapSmtpProvider", () => {
       ]);
 
       expect(findSpecialFolder).toHaveBeenCalledWith("acc-1", "\\Archive");
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100, 200],
-        "Archive",
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100, 200], "Archive");
+      // local rows follow the messages to their new folder/UID
+      expect(applyImapMoveToLocalDb).toHaveBeenCalledWith(
+        "acc-1", "INBOX", "Archive", [100, 200], [[100, 7], [200, 8]],
       );
     });
 
-    it("skips messages already in Archive", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue("Archive");
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("leaves Sent copies of the conversation alone", async () => {
+      vi.mocked(imapMoveMessages).mockResolvedValue([]);
 
+      await provider.archive("thread-1", ["imap-acc-1-Sent-5", "imap-acc-1-INBOX-100"]);
+
+      expect(imapMoveMessages).toHaveBeenCalledTimes(1);
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], "Archive");
+    });
+
+    it("is a no-op when nothing is left in INBOX", async () => {
       await provider.archive("thread-1", ["imap-acc-1-Archive-100"]);
-
       expect(imapMoveMessages).not.toHaveBeenCalled();
     });
 
-    it("falls back to 'Archive' when special folder not found", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue(null);
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("falls back to 'Archive' when no special folder is known", async () => {
+      mockSpecialFolders({ "\\Archive": null });
+      vi.mocked(imapMoveMessages).mockResolvedValue([]);
 
       await provider.archive("thread-1", ["imap-acc-1-INBOX-100"]);
 
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        "Archive",
-      );
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], "Archive");
+    });
+
+    it("throws instead of silently doing nothing when no message ids are given", async () => {
+      await expect(provider.archive("thread-1", [])).rejects.toThrow(/no server messages/);
+      expect(imapMoveMessages).not.toHaveBeenCalled();
+    });
+
+    it("propagates server errors", async () => {
+      vi.mocked(imapMoveMessages).mockRejectedValue(new Error("UID MOVE failed: No NO [TRYCREATE]"));
+      await expect(provider.archive("thread-1", ["imap-acc-1-INBOX-1"])).rejects.toThrow(/UID MOVE failed/);
+      expect(applyImapMoveToLocalDb).not.toHaveBeenCalled();
     });
   });
 
   describe("trash", () => {
-    it("moves messages to Trash folder", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue("Deleted Items");
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("moves the conversation (except Sent/Drafts) to the \\Trash folder", async () => {
+      mockSpecialFolders({ "\\Trash": "Deleted Items" });
+      vi.mocked(imapMoveMessages).mockResolvedValue([]);
 
-      await provider.trash("thread-1", ["imap-acc-1-INBOX-100"]);
+      await provider.trash("thread-1", [
+        "imap-acc-1-INBOX-100",
+        "imap-acc-1-Sorted.Travel-3",
+        "imap-acc-1-Sent-9",
+      ]);
 
       expect(findSpecialFolder).toHaveBeenCalledWith("acc-1", "\\Trash");
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        "Deleted Items",
-      );
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], "Deleted Items");
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "Sorted.Travel", [3], "Deleted Items");
+      expect(imapMoveMessages).toHaveBeenCalledTimes(2);
     });
   });
 
   describe("permanentDelete", () => {
-    it("calls imapDeleteMessages for each folder group", async () => {
+    beforeEach(() => mockSpecialFolders());
+
+    it("only expunges messages that are in Trash or Junk", async () => {
       vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
 
       await provider.permanentDelete("thread-1", [
-        "imap-acc-1-INBOX-100",
+        "imap-acc-1-Trash-100",
+        "imap-acc-1-Junk-7",
         "imap-acc-1-Sent-200",
       ]);
 
       expect(imapDeleteMessages).toHaveBeenCalledTimes(2);
-      expect(imapDeleteMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-      );
-      expect(imapDeleteMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "Sent",
-        [200],
-      );
+      expect(imapDeleteMessages).toHaveBeenCalledWith(mockImapConfig, "Trash", [100]);
+      expect(imapDeleteMessages).toHaveBeenCalledWith(mockImapConfig, "Junk", [7]);
+    });
+
+    it("refuses when nothing is in Trash/Junk", async () => {
+      await expect(
+        provider.permanentDelete("thread-1", ["imap-acc-1-INBOX-1"]),
+      ).rejects.toThrow(/Trash or Junk/);
+      expect(imapDeleteMessages).not.toHaveBeenCalled();
     });
   });
 
   describe("markRead", () => {
-    it("sets Seen flag when read=true", async () => {
+    it("sets Seen on every message, grouped by folder", async () => {
       vi.mocked(imapSetFlags).mockResolvedValue(undefined);
 
-      await provider.markRead("thread-1", ["imap-acc-1-INBOX-100"], true);
+      await provider.markRead("thread-1", ["imap-acc-1-INBOX-100", "imap-acc-1-Sent-3", "imap-acc-1-INBOX-101"], true);
 
-      expect(imapSetFlags).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        ["Seen"],
-        true,
-      );
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100, 101], ["Seen"], true);
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "Sent", [3], ["Seen"], true);
     });
 
     it("removes Seen flag when read=false", async () => {
@@ -316,84 +343,83 @@ describe("ImapSmtpProvider", () => {
 
       await provider.markRead("thread-1", ["imap-acc-1-INBOX-100"], false);
 
-      expect(imapSetFlags).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        ["Seen"],
-        false,
-      );
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], ["Seen"], false);
+    });
+
+    it("throws when there are no messages to flag", async () => {
+      await expect(provider.markRead("thread-1", [], true)).rejects.toThrow(/no server messages/);
     });
   });
 
   describe("star", () => {
-    it("sets Flagged flag when starred=true", async () => {
+    it("flags the latest message when starring", async () => {
       vi.mocked(imapSetFlags).mockResolvedValue(undefined);
 
-      await provider.star("thread-1", ["imap-acc-1-INBOX-100"], true);
+      await provider.star("thread-1", ["imap-acc-1-INBOX-100", "imap-acc-1-INBOX-140"], true);
 
-      expect(imapSetFlags).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        ["Flagged"],
-        true,
-      );
+      expect(imapSetFlags).toHaveBeenCalledTimes(1);
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX", [140], ["Flagged"], true);
+    });
+
+    it("clears the flag on every message when unstarring", async () => {
+      vi.mocked(imapSetFlags).mockResolvedValue(undefined);
+
+      await provider.star("thread-1", ["imap-acc-1-INBOX-100", "imap-acc-1-Archive-2"], false);
+
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], ["Flagged"], false);
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "Archive", [2], ["Flagged"], false);
     });
   });
 
   describe("spam", () => {
-    it("moves to Junk when isSpam=true", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue("Junk E-Mail");
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("moves to the \\Junk folder when isSpam=true", async () => {
+      mockSpecialFolders({ "\\Junk": "Junk E-Mail" });
+      vi.mocked(imapMoveMessages).mockResolvedValue([]);
 
-      await provider.spam("thread-1", ["imap-acc-1-INBOX-100"], true);
+      await provider.spam("thread-1", ["imap-acc-1-INBOX-100", "imap-acc-1-Sent-1"], true);
 
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        "Junk E-Mail",
-      );
+      expect(imapMoveMessages).toHaveBeenCalledTimes(1);
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], "Junk E-Mail");
     });
 
-    it("moves to INBOX when isSpam=false", async () => {
-      vi.mocked(findSpecialFolder).mockResolvedValue("Junk");
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("moves Junk messages back to INBOX when isSpam=false", async () => {
+      mockSpecialFolders();
+      vi.mocked(imapMoveMessages).mockResolvedValue([]);
 
-      await provider.spam("thread-1", ["imap-acc-1-Junk-100"], false);
+      await provider.spam("thread-1", ["imap-acc-1-Junk-100", "imap-acc-1-Archive-4"], false);
 
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "Junk",
-        [100],
-        "INBOX",
-      );
+      expect(imapMoveMessages).toHaveBeenCalledTimes(1);
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "Junk", [100], "INBOX");
     });
   });
 
   describe("moveToFolder", () => {
-    it("moves messages to specified folder", async () => {
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    beforeEach(() => mockSpecialFolders());
 
-      await provider.moveToFolder("thread-1", ["imap-acc-1-INBOX-100"], "Work");
+    it("resolves the label id to the folder path and moves there", async () => {
+      vi.mocked(resolveImapFolderPath).mockResolvedValue("Sorted.Travel");
+      vi.mocked(imapMoveMessages).mockResolvedValue([[100, 55]]);
 
-      expect(imapMoveMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100],
-        "Work",
-      );
+      await provider.moveToFolder("thread-1", ["imap-acc-1-INBOX-100"], "folder-Sorted.Travel");
+
+      expect(resolveImapFolderPath).toHaveBeenCalledWith("acc-1", "folder-Sorted.Travel");
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "INBOX", [100], "Sorted.Travel");
+      expect(applyImapMoveToLocalDb).toHaveBeenCalledWith("acc-1", "INBOX", "Sorted.Travel", [100], [[100, 55]]);
     });
 
-    it("skips messages already in target folder", async () => {
-      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+    it("moves archived messages back to INBOX", async () => {
+      vi.mocked(resolveImapFolderPath).mockResolvedValue("INBOX");
+      vi.mocked(imapMoveMessages).mockResolvedValue([[7, 32200]]);
 
-      await provider.moveToFolder(
-        "thread-1",
-        ["imap-acc-1-Work-100"],
-        "Work",
-      );
+      await provider.moveToFolder("thread-1", ["imap-acc-1-Archive-7"], "INBOX");
+
+      expect(imapMoveMessages).toHaveBeenCalledWith(mockImapConfig, "Archive", [7], "INBOX");
+    });
+
+    it("skips messages already in the target folder", async () => {
+      vi.mocked(resolveImapFolderPath).mockResolvedValue("Work");
+
+      await provider.moveToFolder("thread-1", ["imap-acc-1-Work-100"], "Work");
 
       expect(imapMoveMessages).not.toHaveBeenCalled();
     });
@@ -684,50 +710,31 @@ describe("ImapSmtpProvider", () => {
 
   // ---------- Message ID parsing ----------
 
-  describe("groupByFolder (via actions)", () => {
-    it("groups messages from different folders", async () => {
-      vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
-
-      await provider.permanentDelete("thread-1", [
-        "imap-acc-1-INBOX-100",
-        "imap-acc-1-INBOX-200",
-        "imap-acc-1-Sent-300",
-      ]);
-
-      expect(imapDeleteMessages).toHaveBeenCalledTimes(2);
-      expect(imapDeleteMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX",
-        [100, 200],
-      );
-      expect(imapDeleteMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "Sent",
-        [300],
-      );
-    });
+  describe("message id parsing (via actions)", () => {
+    beforeEach(() => mockSpecialFolders());
 
     it("handles folder names with hyphens", async () => {
-      vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
+      vi.mocked(imapSetFlags).mockResolvedValue(undefined);
 
-      await provider.permanentDelete("thread-1", [
-        "imap-acc-1-INBOX.Sub-Folder-100",
-      ]);
+      await provider.markRead("thread-1", ["imap-acc-1-INBOX.Sub-Folder-100"], true);
 
-      expect(imapDeleteMessages).toHaveBeenCalledWith(
-        mockImapConfig,
-        "INBOX.Sub-Folder",
-        [100],
-      );
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX.Sub-Folder", [100], ["Seen"], true);
     });
 
-    it("skips invalid message IDs", async () => {
-      vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
+    it("skips foreign/invalid ids but still acts on valid ones", async () => {
+      vi.mocked(imapSetFlags).mockResolvedValue(undefined);
       const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-      await provider.permanentDelete("thread-1", ["invalid-id"]);
+      await provider.markRead("thread-1", ["invalid-id", "imap-acc-2-INBOX-1", "imap-acc-1-INBOX-9"], true);
 
-      expect(imapDeleteMessages).not.toHaveBeenCalled();
+      expect(imapSetFlags).toHaveBeenCalledTimes(1);
+      expect(imapSetFlags).toHaveBeenCalledWith(mockImapConfig, "INBOX", [9], ["Seen"], true);
+      spy.mockRestore();
+    });
+
+    it("throws when no id is valid", async () => {
+      const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await expect(provider.trash("thread-1", ["invalid-id"])).rejects.toThrow(/no server messages/);
       spy.mockRestore();
     });
   });

@@ -8,7 +8,7 @@ import {
   getPendingOpsCount,
   compactQueue,
 } from "../db/pendingOperations";
-import { executeQueuedAction } from "../emailActions";
+import { executeQueuedAction, reportActionError } from "../emailActions";
 import { classifyError } from "@/utils/networkErrors";
 
 const BATCH_SIZE = 50;
@@ -48,8 +48,9 @@ async function processQueue(): Promise<void> {
         await updateOperationStatus(op.id, "pending", classified.message);
         await incrementRetry(op.id);
       } else {
-        // Permanent failure
+        // Permanent failure — keep it in the queue as "failed" and tell the user
         await updateOperationStatus(op.id, "failed", classified.message);
+        reportActionError(`Queued ${op.operation_type} failed on the server: ${classified.message}`);
       }
     }
   }

@@ -150,9 +150,9 @@ pub async fn imap_move_messages(
     folder: String,
     uids: Vec<u32>,
     destination: String,
-) -> Result<(), String> {
+) -> Result<Vec<(u32, u32)>, String> {
     if uids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut session = imap_client::connect(&config).await?;
@@ -163,9 +163,9 @@ pub async fn imap_move_messages(
         .collect::<Vec<_>>()
         .join(",");
 
-    imap_client::move_messages(&mut session, &folder, &uid_set, &destination).await?;
+    let mapping = imap_client::move_messages(&mut session, &folder, &uid_set, &destination).await?;
     let _ = session.logout().await;
-    Ok(())
+    Ok(mapping)
 }
 
 #[tauri::command]

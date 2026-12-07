@@ -137,3 +137,94 @@ export async function updateMessageImapFolder(
     [newFolder, accountId, ...messageIds],
   );
 }
+
+/**
+ * Resolve a move destination to an IMAP folder path. Accepts either a label
+ * id (e.g. "folder-Sorted.Travel", "archive", "INBOX" — what the UI passes)
+ * or a raw folder path.
+ */
+export async function resolveImapFolderPath(
+  accountId: string,
+  labelIdOrPath: string,
+): Promise<string> {
+  const db = await getDb();
+  const rows = await db.select<{ imap_folder_path: string | null }[]>(
+    "SELECT imap_folder_path FROM labels WHERE account_id = $1 AND id = $2 AND imap_folder_path IS NOT NULL LIMIT 1",
+    [accountId, labelIdOrPath],
+  );
+  if (rows[0]?.imap_folder_path) return rows[0].imap_folder_path;
+  if (labelIdOrPath.startsWith("folder-")) return labelIdOrPath.slice("folder-".length);
+  return labelIdOrPath;
+}
+
+/** Tables whose `message_id` column points at messages.id. */
+const MESSAGE_ID_REFERENCES = ["attachments", "follow_up_reminders", "link_scan_results"];
+
+let messageColumnsCache: string[] | null = null;
+
+async function getMessageColumns(): Promise<string[]> {
+  if (messageColumnsCache) return messageColumnsCache;
+  const db = await getDb();
+  const cols = await db.select<{ name: string }[]>("PRAGMA table_info(messages)");
+  messageColumnsCache = cols.map((c) => c.name);
+  return messageColumnsCache;
+}
+
+/** @internal test hook */
+export function _resetMessageColumnsCache(): void {
+  messageColumnsCache = null;
+}
+
+/**
+ * After a server-side move, make the local rows follow the messages.
+ *
+ * Message ids encode the server location ("imap-{account}-{folder}-{uid}")
+ * and sync upserts by id, so a moved message gets a new id. With the
+ * server's COPYUID mapping the row is re-keyed to the new folder/UID (and
+ * dependent rows follow); a later sync of the destination then updates the
+ * same row instead of creating a duplicate. UIDs without a mapping (server
+ * without UIDPLUS, or a message that was no longer in the source folder)
+ * have their stale source row dropped; the destination sync re-adds it.
+ */
+export async function applyImapMoveToLocalDb(
+  accountId: string,
+  sourceFolder: string,
+  destFolder: string,
+  uids: number[],
+  mapping: [number, number][],
+): Promise<void> {
+  const db = await getDb();
+  const newUidFor = new Map(mapping);
+  const columns = await getMessageColumns();
+  const copied = columns.filter((c) => c !== "id" && c !== "imap_uid" && c !== "imap_folder");
+
+  for (const uid of uids) {
+    const oldId = `imap-${accountId}-${sourceFolder}-${uid}`;
+    const newUid = newUidFor.get(uid);
+    if (newUid !== undefined) {
+      const newId = `imap-${accountId}-${destFolder}-${newUid}`;
+      const existing = await db.select<{ id: string }[]>(
+        "SELECT id FROM messages WHERE account_id = $1 AND id = $2",
+        [accountId, newId],
+      );
+      if (existing.length === 0) {
+        await db.execute(
+          `INSERT INTO messages (id, imap_uid, imap_folder, ${copied.join(", ")})
+           SELECT $1, $2, $3, ${copied.join(", ")} FROM messages WHERE account_id = $4 AND id = $5`,
+          [newId, newUid, destFolder, accountId, oldId],
+        );
+        for (const table of MESSAGE_ID_REFERENCES) {
+          try {
+            await db.execute(
+              `UPDATE ${table} SET message_id = $1 WHERE account_id = $2 AND message_id = $3`,
+              [newId, accountId, oldId],
+            );
+          } catch (err) {
+            console.warn(`[imap] could not re-key ${table} for ${oldId}:`, err);
+          }
+        }
+      }
+    }
+    await db.execute("DELETE FROM messages WHERE account_id = $1 AND id = $2", [accountId, oldId]);
+  }
+}

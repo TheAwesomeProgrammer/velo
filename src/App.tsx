@@ -429,6 +429,17 @@ export default function App() {
     return unsub;
   }, []);
 
+  // Surface email actions that did not reach the server
+  useEffect(() => {
+    const onActionError = (e: Event) => {
+      const message = (e as CustomEvent<{ message?: string }>).detail?.message ?? "Action failed";
+      setSyncStatus(message);
+      setTimeout(() => setSyncStatus(null), 8_000);
+    };
+    window.addEventListener("velo-action-error", onActionError);
+    return () => window.removeEventListener("velo-action-error", onActionError);
+  }, []);
+
   // Sync theme class to <html> element
   useEffect(() => {
     const root = document.documentElement;
@@ -574,7 +585,7 @@ export default function App() {
       {syncStatus && (
         <div
           className={`fixed bottom-0 left-0 right-0 glass-panel text-white text-xs px-4 py-1.5 text-center z-40 animate-[slideUp_200ms_ease-out,fadeIn_200ms_ease-out] ${
-            syncStatus.startsWith("Sync failed") ? "bg-danger/90" : "bg-accent/90"
+            (syncStatus.startsWith("Sync failed") || syncStatus.includes("failed on the server")) ? "bg-danger/90" : "bg-accent/90"
           }`}
         >
           {syncStatus}

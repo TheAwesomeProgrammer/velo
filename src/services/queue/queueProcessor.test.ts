@@ -16,6 +16,7 @@ vi.mock("../db/pendingOperations", () => ({
 }));
 
 vi.mock("../emailActions", () => ({
+  reportActionError: vi.fn(),
   executeQueuedAction: vi.fn(() => Promise.resolve()),
 }));
 
@@ -42,7 +43,7 @@ import {
   incrementRetry,
   compactQueue,
 } from "../db/pendingOperations";
-import { executeQueuedAction } from "../emailActions";
+import { executeQueuedAction, reportActionError } from "../emailActions";
 import { classifyError } from "@/utils/networkErrors";
 import { startQueueProcessor, stopQueueProcessor, triggerQueueFlush } from "./queueProcessor";
 import { createMockUIStoreState } from "@/test/mocks";
@@ -155,6 +156,7 @@ describe("queueProcessor", () => {
     await triggerQueueFlush();
 
     expect(updateOperationStatus).toHaveBeenCalledWith("op-1", "failed", "Bad request");
+    expect(reportActionError).toHaveBeenCalledWith(expect.stringContaining("Bad request"));
   });
 
   it("updates pending count after processing", async () => {

@@ -453,53 +453,21 @@ pub async fn set_flags(
 
 /// Move messages between folders.
 ///
-/// Tries MOVE first; falls back to COPY + flag Deleted + EXPUNGE.
+/// Uses UID MOVE when advertised, otherwise UID COPY + \Deleted + UID EXPUNGE.
+/// Returns the server's COPYUID mapping `(old_uid, new_uid)` (empty if the
+/// server does not report one) so callers can re-key their local copies.
 pub async fn move_messages(
     session: &mut ImapSession,
     source_folder: &str,
     uid_set: &str,
     dest_folder: &str,
-) -> Result<(), String> {
+) -> Result<super::uid_ops::UidMap, String> {
     tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(source_folder))
         .await
         .map_err(|_| format!("SELECT {source_folder} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
         .map_err(|e| format!("SELECT {source_folder} failed: {e}"))?;
 
-    // Try MOVE extension first
-    match tokio::time::timeout(IMAP_CMD_TIMEOUT, session.uid_mv(uid_set, dest_folder)).await {
-        Ok(Ok(())) => return Ok(()),
-        _ => {
-            // Fallback: COPY, then mark Deleted, then EXPUNGE
-            tokio::time::timeout(IMAP_CMD_TIMEOUT, session.uid_copy(uid_set, dest_folder))
-                .await
-                .map_err(|_| format!("UID COPY timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
-                .map_err(|e| format!("UID COPY failed: {e}"))?;
-
-            tokio::time::timeout(IMAP_CMD_TIMEOUT, async {
-                let store_stream = session
-                    .uid_store(uid_set, "+FLAGS (\\Deleted)")
-                    .await
-                    .map_err(|e| format!("UID STORE +Deleted failed: {e}"))?;
-                let _: Vec<_> = store_stream.collect().await;
-                Ok::<_, String>(())
-            })
-            .await
-            .map_err(|_| format!("UID STORE +Deleted timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))??;
-
-            tokio::time::timeout(IMAP_CMD_TIMEOUT, async {
-                let expunge_stream = session
-                    .expunge()
-                    .await
-                    .map_err(|e| format!("EXPUNGE failed: {e}"))?;
-                let _: Vec<_> = expunge_stream.collect().await;
-                Ok::<_, String>(())
-            })
-            .await
-            .map_err(|_| format!("EXPUNGE timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))??;
-        }
-    }
-
-    Ok(())
+    super::uid_ops::move_selected(session, uid_set, dest_folder, IMAP_CMD_TIMEOUT).await
 }
 
 /// Flag messages as deleted and expunge them.
@@ -524,16 +492,8 @@ pub async fn delete_messages(
     .await
     .map_err(|_| format!("UID STORE +Deleted timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))??;
 
-    tokio::time::timeout(IMAP_CMD_TIMEOUT, async {
-        let expunge_stream = session
-            .expunge()
-            .await
-            .map_err(|e| format!("EXPUNGE failed: {e}"))?;
-        let _: Vec<_> = expunge_stream.collect().await;
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|_| format!("EXPUNGE timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))??;
+    let uidplus = super::uid_ops::has_uidplus(session, IMAP_CMD_TIMEOUT).await;
+    super::uid_ops::expunge_uids(session, uid_set, uidplus, IMAP_CMD_TIMEOUT).await?;
 
     Ok(())
 }

@@ -53,6 +53,7 @@ import {
   executeEmailAction,
 } from "./emailActions";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
+import { getDb } from "@/services/db/connection";
 import { createMockEmailProvider, createMockUIStoreState, createMockThreadStoreState } from "@/test/mocks";
 
 const mockProvider = createMockEmailProvider();
@@ -289,6 +290,88 @@ describe("emailActions", () => {
       });
       expect(result.success).toBe(true);
       expect(mockProvider.createDraft).toHaveBeenCalledWith("base64data", undefined);
+    });
+  });
+
+  describe("message id resolution (IMAP needs messages, callers pass [])", () => {
+    function mockDb(messageIds: string[], labels: string[] = ["INBOX", "UNREAD"]) {
+      const execute = vi.fn(() => Promise.resolve());
+      const select = vi.fn((sql: string) => {
+        if (sql.startsWith("SELECT id FROM messages")) {
+          return Promise.resolve(messageIds.map((id) => ({ id })));
+        }
+        if (sql.startsWith("SELECT label_id FROM thread_labels")) {
+          return Promise.resolve(labels.map((label_id) => ({ label_id })));
+        }
+        if (sql.startsWith("SELECT is_read, is_starred FROM threads")) {
+          return Promise.resolve([{ is_read: 0, is_starred: 0 }]);
+        }
+        return Promise.resolve([]);
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute, select } as never);
+      return { execute, select };
+    }
+
+    it("passes the thread's messages (oldest first) to the provider", async () => {
+      const { select } = mockDb(["imap-a-INBOX-1", "imap-a-INBOX-2"]);
+      await archiveThread("acct-1", "t1", []);
+      expect(select).toHaveBeenCalledWith(
+        expect.stringContaining("ORDER BY date ASC"),
+        ["acct-1", "t1"],
+      );
+      expect(mockProvider.archive).toHaveBeenCalledWith("t1", ["imap-a-INBOX-1", "imap-a-INBOX-2"]);
+    });
+
+    it("resolves for every message-level action", async () => {
+      mockDb(["m1"]);
+      await markThreadRead("acct-1", "t1", [], true);
+      await starThread("acct-1", "t1", [], true);
+      await trashThread("acct-1", "t1", []);
+      await spamThread("acct-1", "t1", [], true);
+      await moveThread("acct-1", "t1", [], "INBOX");
+      await permanentDeleteThread("acct-1", "t1", []);
+      expect(mockProvider.markRead).toHaveBeenCalledWith("t1", ["m1"], true);
+      expect(mockProvider.star).toHaveBeenCalledWith("t1", ["m1"], true);
+      expect(mockProvider.trash).toHaveBeenCalledWith("t1", ["m1"]);
+      expect(mockProvider.spam).toHaveBeenCalledWith("t1", ["m1"], true);
+      expect(mockProvider.moveToFolder).toHaveBeenCalledWith("t1", ["m1"], "INBOX");
+      expect(mockProvider.permanentDelete).toHaveBeenCalledWith("t1", ["m1"]);
+    });
+
+    it("queues the resolved ids when offline", async () => {
+      mockDb(["m1", "m2"]);
+      vi.mocked(useUIStore.getState).mockReturnValue(createMockUIStoreState({ isOnline: false }) as never);
+      await archiveThread("acct-1", "t1", []);
+      expect(enqueuePendingOperation).toHaveBeenCalledWith(
+        "acct-1", "archive", "t1", { threadId: "t1", messageIds: ["m1", "m2"] },
+      );
+    });
+
+    it("restores local labels and reports the error when the server refuses", async () => {
+      const { execute } = mockDb(["m1"], ["INBOX", "UNREAD"]);
+      mockProvider.archive.mockRejectedValueOnce(new Error("UID MOVE failed: NO [TRYCREATE] Mailbox doesn't exist"));
+      const events: string[] = [];
+      const onErr = (e: Event) => events.push((e as CustomEvent<{ message: string }>).detail.message);
+      window.addEventListener("velo-action-error", onErr);
+
+      const result = await archiveThread("acct-1", "t1", []);
+
+      window.removeEventListener("velo-action-error", onErr);
+      expect(result.success).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatch(/^Archive failed on the server: UID MOVE failed/);
+      const calls = execute.mock.calls as unknown as [string, unknown[]][];
+      const reinserted = calls
+        .filter(([sql]) => sql.startsWith("INSERT OR IGNORE INTO thread_labels"))
+        .map(([, params]) => params[2]);
+      expect(reinserted).toEqual(expect.arrayContaining(["INBOX", "UNREAD"]));
+    });
+
+    it("keeps explicit message ids untouched", async () => {
+      const { select } = mockDb(["other"]);
+      await archiveThread("acct-1", "t1", ["m9"]);
+      expect(mockProvider.archive).toHaveBeenCalledWith("t1", ["m9"]);
+      expect(select).not.toHaveBeenCalledWith(expect.stringContaining("SELECT id FROM messages"), expect.anything());
     });
   });
 });

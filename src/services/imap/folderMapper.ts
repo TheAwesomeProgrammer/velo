@@ -52,6 +52,29 @@ const FOLDER_NAME_MAP: Record<string, string> = {
   "[gmail]/important": "\\Important",
 };
 
+function guessSpecialUseFromName(folder: ImapFolder): string | undefined {
+  return FOLDER_NAME_MAP[folder.path.toLowerCase()] ?? FOLDER_NAME_MAP[folder.name.toLowerCase()];
+}
+
+/**
+ * A name-based guess must never take a role that a folder actually
+ * advertises via SPECIAL-USE (or that an earlier folder already guessed).
+ * Otherwise e.g. "INBOX.spam" and the real "\Junk" folder "Junk" both map to
+ * the SPAM label, the later one overwrites the label's folder path, and
+ * "Report spam" moves mail into the wrong folder.
+ */
+function markTakenNameRoles(folders: ImapFolder[]): ImapFolder[] {
+  const taken = new Set(folders.map((f) => f.special_use).filter((s): s is string => !!s));
+  return folders.map((f) => {
+    if (f.special_use) return f;
+    const guess = guessSpecialUseFromName(f);
+    if (!guess) return f;
+    if (taken.has(guess)) return { ...f, name_role_taken: true };
+    taken.add(guess);
+    return f;
+  });
+}
+
 export interface FolderLabelMapping {
   labelId: string;
   labelName: string;
@@ -73,10 +96,7 @@ export function mapFolderToLabel(folder: ImapFolder): FolderLabelMapping {
   }
 
   // Fall back to name-based detection
-  const lowerPath = folder.path.toLowerCase();
-  const lowerName = folder.name.toLowerCase();
-
-  const specialUse = FOLDER_NAME_MAP[lowerPath] ?? FOLDER_NAME_MAP[lowerName];
+  const specialUse = folder.name_role_taken ? undefined : guessSpecialUseFromName(folder);
   if (specialUse) {
     const mapping = SPECIAL_USE_MAP[specialUse];
     if (mapping) {
@@ -154,12 +174,12 @@ export async function syncFoldersToLabels(
  * Excludes special folders like [Gmail] parent folder.
  */
 export function getSyncableFolders(folders: ImapFolder[]): ImapFolder[] {
-  return folders.filter((f) => {
+  return markTakenNameRoles(folders.filter((f) => {
     const lowerPath = f.path.toLowerCase();
     // Skip the Gmail parent container folder
     if (lowerPath === "[gmail]" || lowerPath === "[google mail]") return false;
     // Skip Nostromo-style virtual folders
     if (lowerPath.startsWith("[nostromo]")) return false;
     return true;
-  });
+  }));
 }
