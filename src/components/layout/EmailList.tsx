@@ -56,7 +56,6 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const setLoading = useThreadStore((s) => s.setLoading);
   const removeThreads = useThreadStore((s) => s.removeThreads);
   const clearMultiSelect = useThreadStore((s) => s.clearMultiSelect);
-  const selectAll = useThreadStore((s) => s.selectAll);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const accounts = useAccountStore((s) => s.accounts);
   const activeLabel = useActiveLabel();
@@ -282,11 +281,18 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
   const clearSearch = useThreadStore((s) => s.clearSearch);
 
+  // Guards against out-of-order results when the view changes while a load
+  // is in flight (e.g. All inboxes -> Inbox): only the latest load may write.
+  const loadSeqRef = useRef(0);
+
   const loadThreads = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (!activeAccountId) {
       setThreads([]);
       return;
     }
+    // "All inboxes" while the setting is off: a redirect to Inbox is pending
+    if (isAllInboxes && !allAccountsInbox) return;
 
     clearSearch();
     setLoading(true);
@@ -302,6 +308,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         const db = await getDb();
         const rows = await db.select<SmartFolderRow[]>(sql, params);
         const mapped = await mapSmartFolderRows(rows);
+        if (seq !== loadSeqRef.current) return;
         setThreads(mapped);
         setHasMore(false); // Smart folders load all at once
       } else {
@@ -328,20 +335,22 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         }
 
         const mapped = await mapDbThreads(dbThreads);
+        if (seq !== loadSeqRef.current) return;
         setThreads(mapped);
         setHasMore(dbThreads.length === PAGE_SIZE);
       }
     } catch (err) {
       console.error("Failed to load threads:", err);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [activeAccountId, activeLabel, activeCategory, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads, clearSearch, isAllInboxes, accountIdsKey]);
+  }, [activeAccountId, activeLabel, activeCategory, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads, clearSearch, isAllInboxes, allAccountsInbox, accountIdsKey]);
 
   const loadMore = useCallback(async () => {
     if (!activeAccountId || loadingMore || !hasMore) return;
 
     setLoadingMore(true);
+    const seq = loadSeqRef.current;
     try {
       const offset = threads.length;
       let dbThreads;
@@ -365,6 +374,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       }
 
       const mapped = await mapDbThreads(dbThreads);
+      if (seq !== loadSeqRef.current) return; // view changed meanwhile
       if (mapped.length > 0) {
         setThreads([...threads, ...mapped]);
       }
@@ -629,7 +639,11 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             </span>
             {multiSelectCount < filteredThreads.length && (
               <button
-                onClick={selectAll}
+                onClick={() => {
+                  // Select what is shown (read filter / search applied), not
+                  // hidden threads that bulk actions would otherwise also hit
+                  useThreadStore.setState({ selectedThreadIds: new Set(filteredThreads.map((t) => t.id)) });
+                }}
                 className="text-xs text-accent hover:text-accent-hover transition-colors"
               >
                 Select all
