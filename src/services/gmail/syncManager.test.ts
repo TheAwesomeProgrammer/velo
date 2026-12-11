@@ -148,6 +148,15 @@ describe("syncManager", () => {
       expect(mockInitialSync).not.toHaveBeenCalled();
     });
 
+    it("IMAP delta sync does the INBOX first, then the other folders", async () => {
+      mockGetAccount.mockResolvedValue(makeImapAccount("i1", "imap-synced-1"));
+      mockImapDeltaSync.mockResolvedValue({ messages: [], newInboxMessages: [] });
+
+      await syncAccount("i1");
+
+      expect(mockImapDeltaSync.mock.calls.map((c) => c[2])).toEqual(["inbox", "exceptInbox"]);
+    });
+
     it("queues a second account while sync is in progress", async () => {
       const a1 = makeGmailAccount("a1", "100");
       const a2 = makeGmailAccount("a2", "200");

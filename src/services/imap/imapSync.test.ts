@@ -73,7 +73,7 @@ import {
   createMockImapFetchResult,
 } from "@/test/mocks";
 import { imapListFolders, imapSearchFolder, imapFetchMessages, imapDeltaCheck } from "./tauriCommands";
-import { getAllFolderSyncStates } from "../db/folderSyncState";
+import { getAllFolderSyncStates, upsertFolderSyncState } from "../db/folderSyncState";
 import { getAccount } from "../db/accounts";
 import { withTransaction } from "../db/connection";
 import { upsertMessage, updateMessageThreadIds } from "../db/messages";
@@ -860,5 +860,59 @@ describe("imapDeltaSync new-inbox-mail detection (notifications)", () => {
     vi.mocked(imapSearchFolder).mockRejectedValue("SELECT Broken failed: Mailbox doesn't exist");
 
     await expect(imapDeltaSync("acc-1")).rejects.toThrow("All folders failed to sync");
+  });
+
+  it("saves state for a new folder with nothing in the sync window, so it is not re-searched", async () => {
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Archive.2024", lastUid: null }], {});
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [],
+      folder_status: createMockImapFolderStatus({ uidvalidity: 7, uidnext: 500 }),
+    });
+
+    await imapDeltaSync("acc-1");
+
+    expect(upsertFolderSyncState).toHaveBeenCalledWith(
+      expect.objectContaining({ folder_path: "Archive.2024", uidvalidity: 7, last_uid: 499 }),
+    );
+    expect(imapFetchMessages).not.toHaveBeenCalled();
+  });
+
+  it("does not save last_uid 0 for an empty new folder when UIDNEXT is unknown", async () => {
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Odd", lastUid: null }], {});
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [],
+      folder_status: createMockImapFolderStatus({ uidnext: 0 }),
+    });
+
+    await imapDeltaSync("acc-1");
+
+    expect(upsertFolderSyncState).not.toHaveBeenCalledWith(expect.objectContaining({ folder_path: "Odd" }));
+  });
+
+  it("inbox scope checks only the INBOX, without listing folders", async () => {
+    const fresh = createMockImapMessage({ uid: 101, folder: "INBOX", message_id: "<i1@t>", subject: "Code 123", is_read: false, date: now() });
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Sent", lastUid: 4 }, { path: "Archive", lastUid: null }], { INBOX: [fresh] });
+
+    const result = await imapDeltaSync("acc-1", 365, "inbox");
+
+    expect(imapListFolders).not.toHaveBeenCalled();
+    expect(imapSearchFolder).not.toHaveBeenCalled();
+    expect(vi.mocked(imapDeltaCheck).mock.calls[0]![1]).toEqual([{ folder: "INBOX", last_uid: 100, uidvalidity: 1 }]);
+    expect(result.newInboxMessages.map((m) => m.subject)).toEqual(["Code 123"]);
+  });
+
+  it("inbox scope is a no-op before the INBOX has been synced once", async () => {
+    setup([{ path: "INBOX", lastUid: null }], {});
+
+    await expect(imapDeltaSync("acc-1", 365, "inbox")).resolves.toEqual({ messages: [], newInboxMessages: [] });
+    expect(imapDeltaCheck).not.toHaveBeenCalled();
+  });
+
+  it("exceptInbox scope leaves an already-synced INBOX to the inbox lane", async () => {
+    setup([{ path: "INBOX", lastUid: 100 }, { path: "Sent", lastUid: 4 }], {});
+
+    await imapDeltaSync("acc-1", 365, "exceptInbox");
+
+    expect(vi.mocked(imapDeltaCheck).mock.calls[0]![1].map((r) => r.folder)).toEqual(["Sent"]);
   });
 });

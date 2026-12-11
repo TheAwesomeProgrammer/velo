@@ -1,4 +1,4 @@
-import type { ImapConfig, ImapMessage, DeltaCheckRequest, DeltaCheckResult } from "./tauriCommands";
+import type { ImapConfig, ImapFolder, ImapMessage, DeltaCheckRequest, DeltaCheckResult } from "./tauriCommands";
 import {
   imapListFolders,
   imapGetFolderStatus,
@@ -831,10 +831,30 @@ export interface ImapDeltaSyncResult extends SyncResult {
 }
 
 /**
+ * Which folders a delta sync covers.
+ * - "all": every folder (default).
+ * - "inbox": only the INBOX, using its saved UID state: no LIST, one
+ *   connection. This is the fast path for push (IDLE) and the first step of
+ *   every account sync, so new mail never waits behind the other folders.
+ * - "exceptInbox": every folder but an INBOX that already has saved state
+ *   (it was just handled by an "inbox" pass).
+ */
+export type ImapDeltaScope = "all" | "inbox" | "exceptInbox";
+
+/** The saved sync state of an account's INBOX, if it has been synced before. */
+function findInboxState<T extends { folder_path: string }>(states: T[]): T | undefined {
+  return states.find((s) => s.folder_path.toUpperCase() === "INBOX");
+}
+
+/**
  * Perform delta sync for an IMAP account.
  * Fetches only new messages since the last sync using stored UID state.
  */
-export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<ImapDeltaSyncResult> {
+export async function imapDeltaSync(
+  accountId: string,
+  daysBack = 365,
+  scope: ImapDeltaScope = "all",
+): Promise<ImapDeltaSyncResult> {
   const account = await getAccount(accountId);
   if (!account) {
     throw new Error(`Account ${accountId} not found`);
@@ -844,11 +864,30 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
 
   // Get all folders we've synced before
   const syncStates = await getAllFolderSyncStates(accountId);
+  const inboxState = findInboxState(syncStates);
 
-  // Also check for any new folders
-  const allFolders = await imapListFolders(config);
-  const syncableFolders = getSyncableFolders(allFolders);
-  await syncFoldersToLabels(accountId, syncableFolders);
+  let syncableFolders: ImapFolder[];
+  if (scope === "inbox") {
+    // Nothing saved yet: the full sync discovers and seeds the INBOX.
+    if (!inboxState) return { messages: [], newInboxMessages: [] };
+    syncableFolders = [{
+      path: inboxState.folder_path,
+      raw_path: inboxState.folder_path,
+      name: inboxState.folder_path,
+      delimiter: "/",
+      special_use: "\\Inbox",
+      exists: 1,
+      unseen: 0,
+    }];
+  } else {
+    // Also check for any new folders
+    const allFolders = await imapListFolders(config);
+    syncableFolders = getSyncableFolders(allFolders);
+    await syncFoldersToLabels(accountId, syncableFolders);
+    if (scope === "exceptInbox" && inboxState) {
+      syncableFolders = syncableFolders.filter((f) => f.raw_path !== inboxState.folder_path);
+    }
+  }
 
   const syncStateMap = new Map(syncStates.map((s) => [s.folder_path, s]));
 
@@ -893,6 +932,24 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
       const searchResult = await imapSearchFolder(config, folder.raw_path, sinceDate);
       consecutiveFailures = 0;
 
+      // (Only when the server reported UIDNEXT: last_uid 0 would make the next
+      // delta pull the folder's entire history, ignoring the sync window.)
+      if (searchResult.uids.length === 0 && searchResult.folder_status.uidnext > 1) {
+        // Nothing inside the sync window (e.g. an old archive folder). Save
+        // its state anyway so later syncs only look for mail newer than what
+        // is there now. Without this the folder stayed "new" forever and
+        // every sync re-searched it on its own connection (~1 s per folder,
+        // all before the INBOX was even checked).
+        await upsertFolderSyncState({
+          account_id: accountId,
+          folder_path: folder.raw_path,
+          uidvalidity: searchResult.folder_status.uidvalidity,
+          last_uid: Math.max(0, searchResult.folder_status.uidnext - 1),
+          modseq: null,
+          last_sync_at: Math.floor(Date.now() / 1000),
+        });
+        continue;
+      }
       if (searchResult.uids.length === 0) continue;
 
       const { messages, lastUid } = await fetchMessagesInBatches(

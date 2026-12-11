@@ -5,6 +5,7 @@ import { getSetting } from "../db/settings";
 import { getThreadCountForAccount, deleteAllThreadsForAccount } from "../db/threads";
 import { deleteAllMessagesForAccount } from "../db/messages";
 import { imapInitialSync, imapDeltaSync } from "../imap/imapSync";
+import type { ParsedMessage } from "./messageParser";
 import { clearAllFolderSyncStates } from "../db/folderSyncState";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
 import { hasCalendarSupport, getCalendarProvider } from "../calendar/providerFactory";
@@ -29,12 +30,14 @@ function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done"
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
- * Per-account in-flight sync. Accounts sync independently and in parallel,
- * so one huge (or stalled) mailbox never blocks the others. DB writes are
- * serialised centrally in db/connection.ts, so parallel syncs are safe.
+ * In-flight sync lanes ("full:<id>", "inbox:<id>"). Accounts sync
+ * independently and in parallel, so one huge (or stalled) mailbox never blocks
+ * the others; within an account the INBOX lane runs beside the full sync (the
+ * full sync leaves the INBOX to it). DB writes are serialised centrally in
+ * db/connection.ts, so parallel syncs are safe.
  */
-const inFlight = new Map<string, Promise<void>>();
-/** Accounts that were requested again while already syncing. */
+const inFlight = new Map<string, Promise<unknown>>();
+/** Lanes that were requested again while already running. */
 const rerunRequested = new Set<string>();
 
 export type SyncStatusCallback = (
@@ -90,6 +93,39 @@ async function syncGmailAccount(accountId: string): Promise<void> {
   }
 }
 
+/** Desktop notifications for newly arrived inbox mail (never for the initial historical sync). */
+async function notifyNew(accountId: string, messages: ParsedMessage[] | undefined): Promise<void> {
+  if (!messages?.length) return;
+  try {
+    await notifyNewImapMessages(accountId, messages);
+  } catch (err) {
+    console.warn(`[syncManager] Failed to send IMAP notifications for ${accountId}:`, err);
+  }
+}
+
+/**
+ * INBOX-only delta sync (one IMAP connection, no folder LIST), serialised per
+ * account in its own lane so it never waits behind a full sync of the other
+ * folders. Used for IDLE pushes and as the first step of every account sync.
+ * Refreshes the UI as soon as anything new is stored. Returns the number of
+ * messages stored.
+ */
+function syncImapInbox(accountId: string): Promise<number> {
+  return runLane(`inbox:${accountId}`, async () => {
+    const account = await getAccount(accountId);
+    if (!account?.history_id || account.provider !== "imap") return 0;
+    if (account.auth_method === "oauth2") await ensureFreshToken(account);
+    const syncDays = parseInt((await getSetting("sync_period_days")) ?? "365", 10) || 365;
+
+    const result = await imapDeltaSync(accountId, syncDays, "inbox");
+    if (result.messages.length > 0) {
+      window.dispatchEvent(new Event("velo-sync-done"));
+      await notifyNew(accountId, result.newInboxMessages);
+    }
+    return result.messages.length;
+  });
+}
+
 /**
  * Run a sync for a single IMAP account (initial or delta).
  */
@@ -109,23 +145,21 @@ async function syncImapAccount(accountId: string): Promise<void> {
   const syncDays = parseInt(syncPeriodStr ?? "365", 10) || 365;
 
   if (account.history_id) {
-    // Delta sync — IMAP uses folder-level UID tracking
-    const result = await imapDeltaSync(accountId, syncDays);
-
-    // Desktop notifications for newly arrived inbox mail (never for the
-    // initial historical sync, which takes the other branch below).
-    if (result.newInboxMessages?.length) {
-      try {
-        await notifyNewImapMessages(accountId, result.newInboxMessages);
-      } catch (err) {
-        console.warn(`[syncManager] Failed to send IMAP notifications for ${accountId}:`, err);
-      }
-    }
+    // Delta sync — IMAP uses folder-level UID tracking.
+    // INBOX first, in its own lane, so new mail is stored and shown before
+    // the (much slower) pass over every other folder starts.
+    const inboxCount = await syncImapInbox(accountId).catch((err) => {
+      // The other folders still sync; the error surfaces if they fail too.
+      console.warn(`[syncManager] INBOX sync failed for ${accountId}:`, err);
+      return -1;
+    });
+    const result = await imapDeltaSync(accountId, syncDays, "exceptInbox");
+    await notifyNew(accountId, result.newInboxMessages);
 
     // Recovery: if delta sync found nothing new but the DB has no threads,
     // the previous initial sync likely failed or stored data incorrectly.
     // Force a full re-sync to recover.
-    if (result.messages.length === 0) {
+    if (result.messages.length === 0 && inboxCount === 0) {
       const threadCount = await getThreadCountForAccount(accountId);
       if (threadCount === 0) {
         console.warn(`[syncManager] IMAP delta sync returned 0 new messages and DB has 0 threads for ${accountId} — forcing full re-sync`);
@@ -277,27 +311,37 @@ async function syncAccountInternal(accountId: string): Promise<void> {
   }
 }
 
-function syncOne(accountId: string): Promise<void> {
-  const existing = inFlight.get(accountId);
+/**
+ * Run `fn` in a serialised lane. A request while the lane is busy is
+ * coalesced into a single follow-up run (so changes made meanwhile are still
+ * picked up, without stacking duplicates); callers get the promise of the
+ * whole run, follow-ups included.
+ */
+function runLane<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlight.get(key) as Promise<T> | undefined;
   if (existing) {
-    // Already syncing — coalesce into a single follow-up run so changes made
-    // meanwhile are still picked up, without stacking duplicate syncs.
-    rerunRequested.add(accountId);
+    rerunRequested.add(key);
     return existing;
   }
 
   const run = (async () => {
     try {
-      await syncAccountInternal(accountId);
-      while (rerunRequested.delete(accountId)) {
-        await syncAccountInternal(accountId);
+      let result = await fn();
+      while (rerunRequested.delete(key)) {
+        result = await fn();
       }
+      return result;
     } finally {
-      inFlight.delete(accountId);
+      inFlight.delete(key);
+      rerunRequested.delete(key);
     }
   })();
-  inFlight.set(accountId, run);
+  inFlight.set(key, run);
   return run;
+}
+
+function syncOne(accountId: string): Promise<void> {
+  return runLane(`full:${accountId}`, () => syncAccountInternal(accountId));
 }
 
 async function runSync(accountIds: string[]): Promise<void> {
@@ -334,7 +378,7 @@ export function startBackgroundSync(accountIds: string[], skipImmediateSync = fa
 
   // Push: sync an IMAP account the moment its server announces new mail.
   startImapIdle(accountIds, (accountId) => {
-    void syncOne(accountId);
+    syncImapInbox(accountId).catch((err) => console.warn(`[syncManager] Pushed INBOX sync failed for ${accountId}:`, err));
   }).catch((err) => console.warn("[syncManager] Failed to start IMAP IDLE:", err));
 }
 
@@ -354,6 +398,11 @@ export function stopBackgroundSync(): void {
  * Waits for completion even if a background sync is in progress.
  */
 export async function triggerSync(accountIds: string[]): Promise<void> {
+  // Check the INBOX right away, even if a full sync is still busy with the
+  // other folders (a manual refresh must not wait behind it).
+  for (const id of new Set(accountIds)) {
+    syncImapInbox(id).catch((err) => console.warn(`[syncManager] INBOX sync failed for ${id}:`, err));
+  }
   await runSync(accountIds);
 }
 
