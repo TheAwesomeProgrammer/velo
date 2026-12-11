@@ -110,6 +110,8 @@ pub fn run() {
             commands::imap_sync_folder,
             commands::imap_raw_fetch_diagnostic,
             commands::imap_delta_check,
+            commands::imap_idle_watch,
+            commands::imap_idle_stop,
             commands::smtp_send_email,
             commands::smtp_test_connection,
         ])

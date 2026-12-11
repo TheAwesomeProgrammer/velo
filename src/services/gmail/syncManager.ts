@@ -11,8 +11,11 @@ import { hasCalendarSupport, getCalendarProvider } from "../calendar/providerFac
 import { getVisibleCalendars, upsertCalendar, updateCalendarSyncToken } from "../db/calendars";
 import { upsertCalendarEvent, deleteEventByRemoteId } from "../db/calendarEvents";
 import { notifyNewImapMessages } from "../imap/imapNotifications";
+import { startImapIdle, stopImapIdle } from "../imap/imapIdle";
 
-const SYNC_INTERVAL_MS = 60_000; // 60 seconds — delta syncs are lightweight (single API call when idle)
+// Fallback poll. IMAP INBOX changes are pushed instantly via IDLE (imapIdle.ts);
+// this catches other folders, servers without IDLE and Gmail API accounts.
+const SYNC_INTERVAL_MS = 60_000;
 
 /** Map IMAP sync phases to the SyncProgress phases the UI understands. */
 function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done" {
@@ -328,16 +331,22 @@ export function startBackgroundSync(accountIds: string[], skipImmediateSync = fa
   syncTimer = setInterval(() => {
     runSync(accountIds);
   }, SYNC_INTERVAL_MS);
+
+  // Push: sync an IMAP account the moment its server announces new mail.
+  startImapIdle(accountIds, (accountId) => {
+    void syncOne(accountId);
+  }).catch((err) => console.warn("[syncManager] Failed to start IMAP IDLE:", err));
 }
 
 /**
- * Stop the background sync timer.
+ * Stop the background sync timer and IMAP IDLE watchers.
  */
 export function stopBackgroundSync(): void {
   if (syncTimer) {
     clearInterval(syncTimer);
     syncTimer = null;
   }
+  stopImapIdle();
 }
 
 /**

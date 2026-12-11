@@ -286,6 +286,23 @@ pub async fn imap_delta_check(
     Ok(results)
 }
 
+/// Hold an IMAP IDLE connection on `folder` and emit `imap-idle` events
+/// (`ready`, `exists`) until stopped via `imap_idle_stop` or the connection fails.
+#[tauri::command]
+pub async fn imap_idle_watch(
+    app: tauri::AppHandle,
+    watch_id: String,
+    config: ImapConfig,
+    folder: String,
+) -> Result<(), String> {
+    crate::imap::idle::watch(app, watch_id, config, folder).await
+}
+
+#[tauri::command]
+pub fn imap_idle_stop(watch_id: String) {
+    crate::imap::idle::stop(&watch_id);
+}
+
 // ---------- SMTP commands ----------
 
 #[tauri::command]
