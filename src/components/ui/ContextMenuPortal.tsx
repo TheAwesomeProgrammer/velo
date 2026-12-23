@@ -6,7 +6,7 @@ import { useAccountStore } from "@/stores/accountStore";
 import { getActiveLabel } from "@/router/navigate";
 import { useComposerStore } from "@/stores/composerStore";
 import { useLabelStore } from "@/stores/labelStore";
-import { archiveThread, trashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, addThreadLabel, removeThreadLabel } from "@/services/emailActions";
+import { archiveThread, trashThread, permanentDeleteThread, starThread, spamThread, addThreadLabel, removeThreadLabel } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
 import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
 import { getGmailClient } from "@/services/gmail/tokenManager";
@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import { triggerSync } from "@/services/gmail/syncManager";
 import { useUIStore } from "@/stores/uiStore";
+import { markSelectionRead } from "@/utils/markSelectionRead";
 import { setThreadCategory, ALL_CATEGORIES } from "@/services/db/threadCategories";
 
 function buildQuote(msg: { from_name: string | null; from_address: string | null; date: string | number; body_html: string | null; body_text: string | null }): string {
@@ -250,8 +251,14 @@ function ThreadMenu({
   const allTargetsInLabelAccount = targetIds.every((id) => acct(id) === globalActiveAccountId);
   const allTargetsInMenuAccount = targetIds.every((id) => acct(id) === activeAccountId);
 
+  // Read state: offer "Mark as Read" when any target is unread and "Mark as
+  // Unread" when any target is read (a mixed multi-selection gets both).
+  const targetThreads = isMulti
+    ? threads.filter((t) => selectedThreadIds.has(t.id))
+    : [thread];
+  const anyUnread = targetThreads.some((t) => !t.isRead);
+  const anyRead = targetThreads.some((t) => t.isRead);
   // For single thread: show current state. For multi: be generic
-  const isRead = isMulti ? true : thread.isRead;
   const isStarred = isMulti ? false : thread.isStarred;
   const isPinned = isMulti ? false : thread.isPinned;
   const isMuted = isMulti ? false : thread.isMuted;
@@ -338,13 +345,11 @@ function ThreadMenu({
     }
   };
 
-  const handleToggleRead = async () => {
-    for (const id of targetIds) {
-      const t = threads.find((th) => th.id === id);
-      if (!t) continue;
-      await markThreadRead(acct(id), id, [], !t.isRead);
-    }
-  };
+  // Set every target to the same read state (not a per-thread toggle, which
+  // would flip a mixed selection instead of marking it all read).
+  // isInMultiSelect (not isMulti): a selection of one must also be cleared when
+  // the Read/Unread filter hides the thread, as the bulk bar does.
+  const handleSetRead = (read: boolean) => markSelectionRead(targetThreads, read, isInMultiSelect);
 
   const handleToggleStar = async () => {
     for (const id of targetIds) {
@@ -495,12 +500,12 @@ function ThreadMenu({
       danger: isTrashView,
       action: handleDelete,
     },
-    {
-      id: "toggle-read",
-      label: isRead ? "Mark as Unread" : "Mark as Read",
-      icon: isRead ? Mail : MailOpen,
-      action: handleToggleRead,
-    },
+    ...(anyUnread
+      ? [{ id: "mark-read", label: "Mark as Read", icon: MailOpen, action: () => handleSetRead(true) }]
+      : []),
+    ...(anyRead
+      ? [{ id: "mark-unread", label: "Mark as Unread", icon: Mail, action: () => handleSetRead(false) }]
+      : []),
     {
       id: "toggle-star",
       label: isStarred ? "Unstar" : "Star",

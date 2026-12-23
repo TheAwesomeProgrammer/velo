@@ -570,18 +570,82 @@ export function permanentDeleteThread(
   });
 }
 
+// Latest requested read state per thread, while that request is still being
+// written. A bulk mark-read shows its result for the whole selection at once
+// but writes the threads one after another, so until a thread's turn comes:
+//  - a list reload from the DB must keep showing the requested state, and
+//  - a newer read/unread request for that thread must win over the queued one.
+const readIntents = new Map<string, { seq: number; read: boolean }>();
+let readIntentSeq = 0;
+
+/** Record `read` as the latest requested state for the threads; returns the claim id. */
+export function claimReadIntent(threadIds: Iterable<string>, read: boolean): number {
+  const seq = ++readIntentSeq;
+  for (const id of threadIds) readIntents.set(id, { seq, read });
+  return seq;
+}
+
+/** True while no newer read/unread request has replaced claim `seq` for the thread. */
+export function isReadIntentCurrent(threadId: string, seq: number): boolean {
+  return readIntents.get(threadId)?.seq === seq;
+}
+
+/** Drop the claim once its write settled (no-op when a newer request took over). */
+export function releaseReadIntent(threadId: string, seq: number): void {
+  if (readIntents.get(threadId)?.seq === seq) readIntents.delete(threadId);
+}
+
+/** Requested-but-not-yet-written read state of a thread, if any. */
+export function getPendingReadState(threadId: string): boolean | undefined {
+  return readIntents.get(threadId)?.read;
+}
+
 export function markThreadRead(
   accountId: string,
   threadId: string,
   messageIds: string[],
   read: boolean,
 ): Promise<ActionResult> {
+  const seq = claimReadIntent([threadId], read);
   return executeEmailAction(accountId, {
     type: "markRead",
     threadId,
     messageIds,
     read,
-  });
+  }).finally(() => releaseReadIntent(threadId, seq));
+}
+
+/**
+ * Set several threads (possibly from different accounts) to the same read
+ * state. The new state shows for all of them at once; the writes then run one
+ * after another per account. A thread that gets a newer read/unread request
+ * before its turn is skipped, so the newer request wins.
+ */
+export async function markThreadsRead(
+  threadsByAccount: Map<string, string[]>,
+  read: boolean,
+): Promise<void> {
+  const allIds = [...threadsByAccount.values()].flat();
+  if (allIds.length === 0) return;
+  const seq = claimReadIntent(allIds, read);
+  const { updateThread } = useThreadStore.getState();
+  for (const id of allIds) updateThread(id, { isRead: read });
+  try {
+    await Promise.all(
+      [...threadsByAccount].map(async ([accountId, ids]) => {
+        for (const id of ids) {
+          if (!isReadIntentCurrent(id, seq)) continue;
+          try {
+            await markThreadRead(accountId, id, [], read);
+          } catch (err) {
+            console.error(`Mark ${read ? "read" : "unread"} failed for ${id}:`, err);
+          }
+        }
+      }),
+    );
+  } finally {
+    for (const id of allIds) releaseReadIntent(id, seq);
+  }
 }
 
 export function starThread(

@@ -648,10 +648,10 @@ export const HELP_CATEGORIES: HelpCategory[] = [
         title: "Bulk actions bar",
         summary: "A toolbar appears when multiple threads are selected.",
         description:
-          "When you select two or more threads, a bulk actions bar appears at the top of the email list. It provides one-click buttons for the most common batch operations: Archive, Delete, Mark as Spam, and Clear Selection. This is faster than using keyboard shortcuts when you want to visually confirm your selection before acting. The bar also shows how many threads are currently selected.",
+          "When you select one or more threads, a bulk actions bar appears at the top of the email list. It provides one-click buttons for the most common batch operations: Mark as Read, Mark as Unread, Archive, Delete, Mark as Spam, and Clear Selection. Right-clicking a selected thread offers the same Mark as Read / Mark as Unread actions for the whole selection. This is faster than using keyboard shortcuts when you want to visually confirm your selection before acting. The bar also shows how many threads are currently selected.",
         tips: [
           { text: "Select multiple threads, then use the bar for quick batch actions." },
-          { text: "Available actions: Archive, Delete, Spam, Clear Selection." },
+          { text: "Available actions: Mark as Read, Mark as Unread, Archive, Delete, Spam, Clear Selection." },
           { text: "The bar shows the count of selected threads." },
           { text: "Keyboard shortcuts also work on the selection alongside the bar." },
         ],

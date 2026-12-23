@@ -10,9 +10,10 @@ import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel, useSelectedThreadId, useActiveCategory } from "@/hooks/useRouteNavigation";
 import { navigateToThread, navigateToLabel } from "@/router/navigate";
 import { getThreadsForAccount, getThreadsForCategory, getUnifiedInboxThreads, getThreadLabelIds, deleteThread as deleteThreadFromDb } from "@/services/db/threads";
-import { archiveThread, trashThread, permanentDeleteThread, spamThread } from "@/services/emailActions";
+import { archiveThread, trashThread, permanentDeleteThread, spamThread, getPendingReadState } from "@/services/emailActions";
 import { ALL_INBOXES_LABEL, ALL_INBOXES_TITLE } from "@/constants/unifiedInbox";
 import { getAccountColor, groupThreadIdsByAccount } from "@/utils/threadAccount";
+import { markSelectionRead } from "@/utils/markSelectionRead";
 import { getCategoriesForThreads, getCategoryUnreadCounts } from "@/services/db/threadCategories";
 import { getActiveFollowUpThreadIds } from "@/services/db/followUpReminders";
 import { getBundleRules, getHeldThreadIds, getBundleSummaries, type DbBundleRule } from "@/services/db/bundleRules";
@@ -24,7 +25,7 @@ import { useComposerStore } from "@/stores/composerStore";
 import { getMessagesForThread } from "@/services/db/messages";
 import { getSmartFolderSearchQuery, mapSmartFolderRows, type SmartFolderRow } from "@/services/search/smartFolderQuery";
 import { getDb } from "@/services/db/connection";
-import { Archive, Trash2, X, Ban, Filter, ChevronRight, Package, FolderSearch } from "lucide-react";
+import { Archive, Trash2, X, Ban, Filter, ChevronRight, Package, FolderSearch, Mail, MailOpen } from "lucide-react";
 import { EmptyState } from "../ui/EmptyState";
 import {
   InboxClearIllustration,
@@ -117,6 +118,21 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
   const openMenu = useContextMenuStore((s) => s.openMenu);
   const multiSelectCount = selectedThreadIds.size;
+  // Which read states the selection holds decides which of "Mark as read" /
+  // "Mark as unread" is enabled in the bulk bar (a mixed selection gets both).
+  const { selectionHasUnread, selectionHasRead } = useMemo(() => {
+    let unread = false;
+    let read = false;
+    if (selectedThreadIds.size > 0) {
+      for (const t of threads) {
+        if (!selectedThreadIds.has(t.id)) continue;
+        if (t.isRead) read = true;
+        else unread = true;
+        if (read && unread) break;
+      }
+    }
+    return { selectionHasUnread: unread, selectionHasRead: read };
+  }, [threads, selectedThreadIds]);
 
   const openComposer = useComposerStore((s) => s.openComposer);
   const multiSelectBarRef = useRef<HTMLDivElement>(null);
@@ -222,6 +238,13 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     await runBulk("spam", (accountId, id) => spamThread(accountId, id, [], !isSpamView));
   };
 
+  // Mark every selected thread read (or unread). Unlike the other bulk
+  // actions the threads stay in the list, so they are not removed up front.
+  const handleBulkMarkRead = async (read: boolean) => {
+    if (multiSelectCount === 0) return;
+    await markSelectionRead(threads.filter((t) => selectedThreadIds.has(t.id)), read, true);
+  };
+
   const searchThreadIds = useThreadStore((s) => s.searchThreadIds);
   const searchQuery = useThreadStore((s) => s.searchQuery);
 
@@ -266,7 +289,8 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           snippet: t.snippet,
           lastMessageAt: t.last_message_at ?? 0,
           messageCount: t.message_count,
-          isRead: t.is_read === 1,
+          // A read/unread request still being written wins over the DB row
+          isRead: getPendingReadState(t.id) ?? t.is_read === 1,
           isStarred: t.is_starred === 1,
           isPinned: t.is_pinned === 1,
           isMuted: t.is_muted === 1,
@@ -309,7 +333,8 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         const rows = await db.select<SmartFolderRow[]>(sql, params);
         const mapped = await mapSmartFolderRows(rows);
         if (seq !== loadSeqRef.current) return;
-        setThreads(mapped);
+        // Keep the state of a running bulk mark read/unread across reloads
+        setThreads(mapped.map((t) => ({ ...t, isRead: getPendingReadState(t.id) ?? t.isRead })));
         setHasMore(false); // Smart folders load all at once
       } else {
         let dbThreads;
@@ -632,7 +657,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
       {/* Multi-select action bar */}
       <CSSTransition nodeRef={multiSelectBarRef} in={multiSelectCount > 0} timeout={150} classNames="slide-down" unmountOnExit>
-        <div ref={multiSelectBarRef} className="px-3 py-2 border-b border-border-primary bg-accent/5 flex items-center justify-between">
+        <div ref={multiSelectBarRef} className="px-3 py-2 border-b border-border-primary bg-accent/5 flex flex-wrap items-center justify-between gap-y-1">
           <div className="flex items-center gap-2">
             <span className="text-xs font-medium text-text-primary">
               {multiSelectCount} selected
@@ -650,7 +675,25 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
               </button>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5 ml-auto">
+            <button
+              onClick={() => handleBulkMarkRead(true)}
+              disabled={!selectionHasUnread}
+              title="Mark selected as read"
+              aria-label="Mark selected as read"
+              className="p-1.5 text-text-secondary enabled:hover:text-text-primary enabled:hover:bg-bg-hover rounded transition-colors disabled:opacity-35"
+            >
+              <MailOpen size={14} />
+            </button>
+            <button
+              onClick={() => handleBulkMarkRead(false)}
+              disabled={!selectionHasRead}
+              title="Mark selected as unread"
+              aria-label="Mark selected as unread"
+              className="p-1.5 text-text-secondary enabled:hover:text-text-primary enabled:hover:bg-bg-hover rounded transition-colors disabled:opacity-35"
+            >
+              <Mail size={14} />
+            </button>
             <button
               onClick={handleBulkArchive}
               title="Archive selected"

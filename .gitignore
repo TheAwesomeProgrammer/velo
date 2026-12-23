@@ -77,3 +77,7 @@ velo-*.tar.gz
 *.flatpak
 *.rpm
 *.src.rpm
+
+# End-to-end run output (screenshots show real mail)
+e2e/artifacts/
+e2e-deps/

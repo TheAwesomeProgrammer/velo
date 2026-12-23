@@ -108,7 +108,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
   // Auto-mark unread threads as read when opened (respects mark-as-read setting)
   const markAsReadBehavior = useUIStore((s) => s.markAsReadBehavior);
   useEffect(() => {
-    if (!accountId || thread.isRead || markedReadRef.current === thread.id) return;
+    if (!accountId || markedReadRef.current === thread.id) return;
+    if (thread.isRead) {
+      // Already read while open: a later explicit "mark as unread" must stick,
+      // so auto-mark fires at most once per opened thread.
+      markedReadRef.current = thread.id;
+      return;
+    }
     if (markAsReadBehavior === "manual") return;
 
     const markRead = () => {

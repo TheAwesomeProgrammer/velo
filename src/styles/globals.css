@@ -348,8 +348,8 @@ body {
 
 /* CSSTransition: slide-down (multi-select bar) */
 .slide-down-enter { opacity: 0; max-height: 0; overflow: hidden; }
-.slide-down-enter-active { opacity: 1; max-height: 60px; transition: all var(--anim-fast) ease-out; }
-.slide-down-exit { opacity: 1; max-height: 60px; }
+.slide-down-enter-active { opacity: 1; max-height: 96px; transition: all var(--anim-fast) ease-out; }
+.slide-down-exit { opacity: 1; max-height: 96px; }
 .slide-down-exit-active { opacity: 0; max-height: 0; overflow: hidden; transition: all var(--anim-fast) ease-in; }
 
 /* CSSTransition: toast (slide up from bottom + fade) */
