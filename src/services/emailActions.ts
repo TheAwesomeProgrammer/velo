@@ -5,6 +5,19 @@ import { enqueuePendingOperation } from "@/services/db/pendingOperations";
 import { classifyError } from "@/utils/networkErrors";
 import { getDb } from "@/services/db/connection";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
+import {
+  claimReadIntent,
+  isReadIntentCurrent,
+  notifyUnreadChanged,
+  releaseReadIntent,
+} from "@/services/readIntents";
+
+export {
+  claimReadIntent,
+  getPendingReadState,
+  isReadIntentCurrent,
+  releaseReadIntent,
+} from "@/services/readIntents";
 
 // ---------------------------------------------------------------------------
 // Action types
@@ -463,6 +476,7 @@ export async function executeEmailAction(
   // 2. Local DB update
   try {
     await applyLocalDbUpdate(accountId, action);
+    notifyUnreadChanged();
   } catch (err) {
     console.warn("Local DB update failed:", err);
   }
@@ -568,36 +582,6 @@ export function permanentDeleteThread(
     threadId,
     messageIds,
   });
-}
-
-// Latest requested read state per thread, while that request is still being
-// written. A bulk mark-read shows its result for the whole selection at once
-// but writes the threads one after another, so until a thread's turn comes:
-//  - a list reload from the DB must keep showing the requested state, and
-//  - a newer read/unread request for that thread must win over the queued one.
-const readIntents = new Map<string, { seq: number; read: boolean }>();
-let readIntentSeq = 0;
-
-/** Record `read` as the latest requested state for the threads; returns the claim id. */
-export function claimReadIntent(threadIds: Iterable<string>, read: boolean): number {
-  const seq = ++readIntentSeq;
-  for (const id of threadIds) readIntents.set(id, { seq, read });
-  return seq;
-}
-
-/** True while no newer read/unread request has replaced claim `seq` for the thread. */
-export function isReadIntentCurrent(threadId: string, seq: number): boolean {
-  return readIntents.get(threadId)?.seq === seq;
-}
-
-/** Drop the claim once its write settled (no-op when a newer request took over). */
-export function releaseReadIntent(threadId: string, seq: number): void {
-  if (readIntents.get(threadId)?.seq === seq) readIntents.delete(threadId);
-}
-
-/** Requested-but-not-yet-written read state of a thread, if any. */
-export function getPendingReadState(threadId: string): boolean | undefined {
-  return readIntents.get(threadId)?.read;
 }
 
 export function markThreadRead(

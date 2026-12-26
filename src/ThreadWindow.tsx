@@ -12,6 +12,7 @@ import { getThreadById, getThreadLabelIds } from "./services/db/threads";
 import { getThemeById, COLOR_THEMES } from "./constants/themes";
 import type { ColorThemeId } from "./constants/themes";
 import type { Thread } from "./stores/threadStore";
+import { forwardUnreadChanges } from "./services/badgeManager";
 
 export default function ThreadWindow() {
   const { setTheme, setFontScale, setColorTheme } = useUIStore();
@@ -106,6 +107,9 @@ export default function ThreadWindow() {
     init();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- store setters are stable references
   }, []);
+
+  // Reading or archiving here changes the main window's unread badge
+  useEffect(() => forwardUnreadChanges(), []);
 
   // Sync theme class to <html>
   const theme = useUIStore((s) => s.theme);

@@ -100,7 +100,8 @@ velo/
 │   │   ├── queue/            # Offline queue processor
 │   │   ├── tasks/            # Task recurrence manager
 │   │   ├── emailActions.ts   # Centralized email action service (offline-aware)
-│   │   ├── badgeManager.ts   # Taskbar badge count
+│   │   ├── badgeManager.ts   # Unread badge (taskbar, tray tooltip)
+│   │   ├── taskbarBadge.ts   # Draws the badge for the Windows taskbar
 │   │   ├── deepLinkHandler.ts # mailto: protocol handler
 │   │   └── globalShortcut.ts # System-wide compose shortcut
 │   ├── stores/               # Zustand stores (9): ui, account, thread,
@@ -170,7 +171,7 @@ All business logic lives in `src/services/` as plain async functions (except `Gm
 | `tasks/` | Task recurrence manager |
 | `smartLabels/` | AI-powered auto-labeling with two-phase matching (criteria + AI) |
 
-**Root-level services:** `emailActions.ts` (centralized offline-aware email actions), `badgeManager.ts` (taskbar badge), `deepLinkHandler.ts` (mailto: protocol), `globalShortcut.ts` (system-wide compose)
+**Root-level services:** `emailActions.ts` (centralized offline-aware email actions), `badgeManager.ts` (unread badge on the taskbar), `readIntents.ts` (pending read/unread requests), `deepLinkHandler.ts` (mailto: protocol), `globalShortcut.ts` (system-wide compose)
 
 ## UI Layer
 

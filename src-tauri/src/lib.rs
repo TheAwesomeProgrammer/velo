@@ -6,6 +6,7 @@ use tauri::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
 
+mod badge;
 mod commands;
 mod imap;
 mod oauth;
@@ -91,6 +92,7 @@ pub fn run() {
             oauth::oauth_exchange_token,
             oauth::oauth_refresh_token,
             set_tray_tooltip,
+            badge::set_taskbar_badge,
             close_splashscreen,
             open_devtools,
             commands::imap_test_connection,
@@ -234,6 +236,9 @@ pub fn run() {
                     let _ = window.set_decorations(false);
                 }
             }
+
+            #[cfg(windows)]
+            badge::init(app.handle());
 
             // Start hidden in tray if launched with --hidden (autostart)
             if std::env::args().any(|a| a == "--hidden") {

@@ -118,7 +118,7 @@ function syncImapInbox(accountId: string): Promise<number> {
     const syncDays = parseInt((await getSetting("sync_period_days")) ?? "365", 10) || 365;
 
     const result = await imapDeltaSync(accountId, syncDays, "inbox");
-    if (result.messages.length > 0) {
+    if (result.messages.length > 0 || result.readElsewhere) {
       window.dispatchEvent(new Event("velo-sync-done"));
       await notifyNew(accountId, result.newInboxMessages);
     }

@@ -98,6 +98,8 @@ export interface DeltaCheckRequest {
   folder: string;
   last_uid: number;
   uidvalidity: number;
+  /** Also report which messages are unread on the server. */
+  check_unseen?: boolean;
 }
 
 export interface DeltaCheckResult {
@@ -105,6 +107,8 @@ export interface DeltaCheckResult {
   uidvalidity: number;
   new_uids: number[];
   uidvalidity_changed: boolean;
+  /** UIDs unread on the server; null/absent when not asked for or not known. */
+  unseen_uids?: number[] | null;
 }
 
 // ---------- SMTP types ----------

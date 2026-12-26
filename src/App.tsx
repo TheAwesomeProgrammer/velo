@@ -43,7 +43,7 @@ import {
   unregisterComposeShortcut,
 } from "./services/globalShortcut";
 import { initDeepLinkHandler } from "./services/deepLinkHandler";
-import { updateBadgeCount } from "./services/badgeManager";
+import { startBadgeUpdates, stopBadgeUpdates } from "./services/badgeManager";
 import {
   startQueueProcessor,
   stopQueueProcessor,
@@ -189,6 +189,9 @@ export default function App() {
     async function init() {
       try {
         await runMigrations();
+
+        // Unread badge first, so that nothing below can delay or prevent it
+        startBadgeUpdates();
 
         const ui = useUIStore.getState();
 
@@ -351,9 +354,6 @@ export default function App() {
         // Initialize deep link handler
         deepLinkCleanupRef.current = await initDeepLinkHandler();
 
-        // Initial badge count
-        await updateBadgeCount();
-
         // Load initial task count
         const activeAcct = useAccountStore.getState().activeAccountId;
         if (activeAcct) {
@@ -381,6 +381,7 @@ export default function App() {
       stopQueueProcessor();
       stopPreCacheManager();
       stopUpdateChecker();
+      stopBadgeUpdates();
       unregisterComposeShortcut();
       deepLinkCleanupRef.current?.();
     };
@@ -409,7 +410,6 @@ export default function App() {
         setSyncStatus("Sync complete");
         setTimeout(() => setSyncStatus(null), 2_000);
         window.dispatchEvent(new Event("velo-sync-done"));
-        updateBadgeCount();
 
         // Backfill uncategorized threads after first successful sync
         if (!backfillDoneRef.current) {

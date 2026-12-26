@@ -6,6 +6,7 @@ import { useAccountStore } from "@/stores/accountStore";
 import { getSetting, setSetting, getSecureSetting, setSecureSetting } from "@/services/db/settings";
 import { PROVIDER_MODELS } from "@/services/ai/types";
 import { deleteAccount } from "@/services/db/accounts";
+import { notifyUnreadChanged } from "@/services/readIntents";
 import { removeClient, reauthorizeAccount } from "@/services/gmail/tokenManager";
 import { triggerSync, forceFullSync, resyncAccount } from "@/services/gmail/syncManager";
 import {
@@ -311,6 +312,7 @@ export function SettingsPage() {
       removeClient(accountId);
       await deleteAccount(accountId);
       removeAccountFromStore(accountId);
+      notifyUnreadChanged();
     },
     [removeAccountFromStore],
   );

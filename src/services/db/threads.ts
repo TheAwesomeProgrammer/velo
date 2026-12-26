@@ -248,6 +248,28 @@ export async function getUnreadInboxCount(): Promise<number> {
   return rows[0]?.count ?? 0;
 }
 
+/** How many of the given threads are in the inbox and stored as read / unread. */
+export async function countInboxThreadsAmong(
+  threadIds: string[],
+  isRead: boolean,
+): Promise<number> {
+  if (threadIds.length === 0) return 0;
+  const db = await getDb();
+  let total = 0;
+  for (let i = 0; i < threadIds.length; i += 400) {
+    const ids = threadIds.slice(i, i + 400);
+    const placeholders = ids.map((_, n) => `$${n + 2}`).join(", ");
+    const rows = await db.select<{ count: number }[]>(
+      `SELECT COUNT(*) as count FROM threads t
+       INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
+       WHERE tl.label_id = 'INBOX' AND t.is_read = $1 AND t.id IN (${placeholders})`,
+      [isRead ? 1 : 0, ...ids],
+    );
+    total += rows[0]?.count ?? 0;
+  }
+  return total;
+}
+
 export async function deleteThread(
   accountId: string,
   threadId: string,

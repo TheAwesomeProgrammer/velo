@@ -682,6 +682,7 @@ pub async fn delta_check_folders(
                 uidvalidity: current_uidvalidity,
                 new_uids: vec![],
                 uidvalidity_changed: true,
+                unseen_uids: None,
             });
             continue;
         }
@@ -704,11 +705,28 @@ pub async fn delta_check_folders(
             }
         };
 
+        let unseen_uids = if req.check_unseen {
+            match tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search("UNSEEN")).await {
+                Ok(Ok(uids)) => Some(uids.into_iter().collect()),
+                Ok(Err(e)) => {
+                    log::warn!("delta_check: UID SEARCH UNSEEN {} failed: {e}", req.folder);
+                    None
+                }
+                Err(_) => {
+                    log::warn!("delta_check: UID SEARCH UNSEEN {} timed out after {}s", req.folder, IMAP_SEARCH_TIMEOUT.as_secs());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         results.push(DeltaCheckResult {
             folder: req.folder.clone(),
             uidvalidity: current_uidvalidity,
             new_uids,
             uidvalidity_changed: false,
+            unseen_uids,
         });
     }
 
