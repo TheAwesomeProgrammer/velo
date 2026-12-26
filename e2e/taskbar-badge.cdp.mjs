@@ -82,10 +82,18 @@ Add-Type -Namespace W -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string c, string n);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 '@
 [void][W.U]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $main = [IntPtr]::Zero
-foreach ($p in Get-Process velo -ErrorAction SilentlyContinue) { if ($p.MainWindowHandle -ne 0) { $main = $p.MainWindowHandle } }
+# Not MainWindowHandle: once Velo is minimized that is one of its helper windows
+$velo = @(Get-Process velo -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$h = [IntPtr]::Zero
+while (($h = [W.U]::FindWindowEx([IntPtr]::Zero, $h, 'Tauri Window', [NullString]::Value)) -ne [IntPtr]::Zero) {
+  $owner = [uint32]0; [void][W.U]::GetWindowThreadProcessId($h, [ref]$owner)
+  if ($velo -contains $owner) { $main = $h; break }
+}
 if ($env:BADGE_DO -eq 'minimize') { [void][W.U]::ShowWindow($main, 6); exit }
 if ($env:BADGE_DO -eq 'restore') { [void][W.U]::ShowWindow($main, 9); exit }
 $tray = [W.U]::FindWindow('Shell_TrayWnd', $null)
@@ -158,17 +166,32 @@ const page = browser
 if (!page) throw new Error("Velo's main window was not found");
 
 /** Counts Velo sent to the tray tooltip, newest last. Seen only from now on. */
-const told = [];
-page.on("request", (req) => {
-  if (!req.url().includes("set_tray_tooltip")) return;
-  const text = req.postDataJSON()?.tooltip ?? "";
-  told.push({ at: Date.now(), count: Number(/(\d+) unread/.exec(text)?.[1] ?? 0) });
+// Velo's CSP blocks ipc.localhost, so Tauri talks over webview.postMessage and
+// there is no network request to listen to.
+await page.evaluate(() => {
+  const w = window.chrome.webview;
+  window.__toldCounts = [];
+  if (w.__badgeTest) return;
+  const post = w.postMessage;
+  w.postMessage = function (msg, ...rest) {
+    try {
+      const m = typeof msg === "string" && msg.includes("set_tray_tooltip") ? JSON.parse(msg) : null;
+      if (m?.cmd === "set_tray_tooltip") {
+        window.__toldCounts.push(Number(/(\d+) unread/.exec(m.payload?.tooltip ?? "")?.[1] ?? 0));
+      }
+    } catch {
+      // never get in the way of the app
+    }
+    return post.call(this, msg, ...rest);
+  };
+  w.__badgeTest = true;
 });
+const lastTold = () => page.evaluate(() => window.__toldCounts.at(-1));
 
 /** Wait until Velo announced the DB's count. */
 async function announced(count, timeoutMs = 5000) {
   const start = Date.now();
-  const ok = await until(() => told.at(-1)?.count === count, timeoutMs, 50);
+  const ok = await until(async () => (await lastTold()) === count, timeoutMs, 50);
   await sleep(700); // Windows fades the new overlay in
   return { ok, ms: Date.now() - start - 700 };
 }
