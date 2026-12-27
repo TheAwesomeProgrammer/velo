@@ -94,6 +94,9 @@ pub struct DeltaCheckRequest {
     pub folder: String,
     pub last_uid: u32,
     pub uidvalidity: u32,
+    /// Also report which messages are unread on the server.
+    #[serde(default)]
+    pub check_unseen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,4 +105,6 @@ pub struct DeltaCheckResult {
     pub uidvalidity: u32,
     pub new_uids: Vec<u32>,
     pub uidvalidity_changed: bool,
+    /// UIDs unread on the server; `None` when not asked for or not known.
+    pub unseen_uids: Option<Vec<u32>>,
 }

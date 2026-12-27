@@ -2,6 +2,7 @@ import { getDb } from "../db/connection";
 import { withTransaction } from "../db/connection";
 import { getCurrentUnixTimestamp } from "@/utils/timestamp";
 import { createBackgroundChecker } from "../backgroundCheckers";
+import { notifyUnreadChanged } from "../readIntents";
 
 /**
  * Check for snoozed threads that should be un-snoozed (time has passed).
@@ -66,6 +67,7 @@ export async function snoozeThread(
       [accountId, threadId],
     );
   });
+  notifyUnreadChanged();
 }
 
 const snoozeChecker = createBackgroundChecker("Snooze", checkSnoozedThreads);

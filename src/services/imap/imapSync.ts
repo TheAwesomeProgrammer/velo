@@ -31,6 +31,7 @@ import {
   type ThreadGroup,
 } from "../threading/threadBuilder";
 import { getPendingOpsForResource } from "../db/pendingOperations";
+import { applyReadElsewhere, getUnreadByFolder } from "./readStateSync";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -828,6 +829,8 @@ export interface ImapDeltaSyncResult extends SyncResult {
    * Used to fire desktop notifications.
    */
   newInboxMessages: ParsedMessage[];
+  /** Messages marked read because they were read, moved or deleted in another client. */
+  readElsewhere?: number;
 }
 
 /**
@@ -989,13 +992,18 @@ export async function imapDeltaSync(
 
   // Batch-check existing folders in a single IMAP connection.
   // Falls back to per-folder checks if the batch command fails.
+  let readElsewhere = 0;
   if (existingFolders.length > 0) {
+    // Folders holding unread mail are also checked for mail read elsewhere.
+    const unreadByFolder = await getUnreadByFolder(accountId);
+    const checkedAt = Date.now();
     const deltaRequests: DeltaCheckRequest[] = existingFolders.map((folder) => {
       const savedState = syncStateMap.get(folder.raw_path)!;
       return {
         folder: folder.raw_path,
         last_uid: savedState.last_uid,
         uidvalidity: savedState.uidvalidity ?? 0,
+        ...(unreadByFolder.has(folder.raw_path) ? { check_unseen: true } : {}),
       };
     });
 
@@ -1088,6 +1096,20 @@ export async function imapDeltaSync(
           continue;
         }
 
+        if (deltaResult.unseen_uids) {
+          try {
+            readElsewhere += await applyReadElsewhere(
+              accountId,
+              unreadByFolder.get(folder.raw_path) ?? [],
+              savedState.last_uid,
+              deltaResult.unseen_uids,
+              checkedAt,
+            );
+          } catch (err) {
+            console.warn(`[imapSync] Could not apply read state for folder ${folder.path}:`, err);
+          }
+        }
+
         // Normal delta: fetch the new UIDs returned by delta check
         if (deltaResult.new_uids.length === 0) continue;
 
@@ -1148,7 +1170,7 @@ export async function imapDeltaSync(
   }
 
   if (allThreadable.length === 0) {
-    return { messages: [], newInboxMessages: [] };
+    return { messages: [], newInboxMessages: [], ...(readElsewhere > 0 ? { readElsewhere } : {}) };
   }
 
   // Build RFC Message-ID → labels map for cross-folder label merging
@@ -1184,5 +1206,6 @@ export async function imapDeltaSync(
   return {
     messages: storedMessages,
     newInboxMessages: storedMessages.filter((m) => newInboxIds.has(m.id)),
+    ...(readElsewhere > 0 ? { readElsewhere } : {}),
   };
 }
